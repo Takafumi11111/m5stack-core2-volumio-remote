@@ -1284,14 +1284,32 @@ void cfgCenter(const String& a, const String& b, bool spin) {
   }
 }
 
-// 一覧の 1 行（絵・名前・右に小さく・右端に印）
+// 入り切りのスイッチ（たたくと切り替わる行の右端。幅 22・高さ 12）
+void icSwitch(int cx, int cy, bool on) {
+  if (on) {
+    canvas.fillRoundRect(cx - 11, cy - 6, 22, 12, 6, C_WHITE);
+    canvas.fillCircle(cx + 5, cy, 4, C_BG);
+  } else {
+    canvas.drawRoundRect(cx - 11, cy - 6, 22, 12, 6, C_SMALL);
+    canvas.fillCircle(cx - 5, cy, 3, C_SMALL);
+  }
+}
+// 切り替え（たたくと次の言語になる行の右端。左右の矢印）
+void icSwap(int cx, int cy, uint16_t c) {
+  canvas.drawFastHLine(cx - 7, cy - 3, 12, c);
+  canvas.fillTriangle(cx + 8, cy - 3, cx + 4, cy - 6, cx + 4, cy, c);
+  canvas.drawFastHLine(cx - 5, cy + 3, 12, c);
+  canvas.fillTriangle(cx - 8, cy + 3, cx - 4, cy, cx - 4, cy + 6, c);
+}
+
+// 一覧の 1 行（絵・名前・右に小さく・右端に印。印は 1 進む・2 選んでいる・3 鍵・4 と 5 スイッチの入と切・6 切り替え）
 void cfgRow(int i, int y, void (*icon)(int, int), const String& name, const String& small, int mark) {
   if (cfgPressed == i && !cfgDragging) canvas.fillRect(0, y, W, C_ROW, C_KEY);
   canvas.drawFastHLine(M, y + C_ROW - 1, W - 2 * M, C_LINE);
   if (icon) icon(M + 8, y + C_ROW / 2);
   canvas.setFont(&fonts::lgfxJapanGothicP_12);
   int sw = small.length() ? canvas.textWidth(small) + 8 : 0;
-  int right = W - M - (mark ? 20 : 0);
+  int right = W - M - (mark ? 30 : 0);   // 右に小さく出す字は、印のある行どうしで右端をそろえる
   canvas.setTextColor(C_SMALL);
   canvas.setTextDatum(middle_right);
   if (sw) canvas.drawString(small, right, y + C_ROW / 2);
@@ -1304,6 +1322,8 @@ void cfgRow(int i, int y, void (*icon)(int, int), const String& name, const Stri
   if (mark == 1) icChevron(W - M - 6, y + C_ROW / 2, C_SMALL);
   if (mark == 2) icCheck(W - M - 8, y + C_ROW / 2, C_WHITE);
   if (mark == 3) icLock(W - M - 8, y + C_ROW / 2, C_SMALL);
+  if (mark == 4 || mark == 5) icSwitch(W - M - 11, y + C_ROW / 2, mark == 4);
+  if (mark == 6) icSwap(W - M - 9, y + C_ROW / 2, C_SMALL);
 }
 
 int netShown = 0;   // 一覧に並べている Wi-Fi の行の数
@@ -1348,8 +1368,8 @@ void drawSettings() {
       cfgTitle(TR("設定", "Settings"));
       cfgRow(0, C_LIST_Y, drawWifiMenuIcon, "Wi-Fi", WiFi.isConnected() ? WiFi.SSID() : String(TR("つながっていません", "Not connected")), 1);
       cfgRow(1, C_LIST_Y + C_ROW, drawVolIcon, "Volumio", volumioName(), 1);
-      cfgRow(2, C_LIST_Y + 2 * C_ROW, drawLangIcon, TR("言語", "Language"), i18n::en ? "English" : "日本語", 0);
-      cfgRow(3, C_LIST_Y + 3 * C_ROW, drawLedIcon, "LED", ledsOn ? TR("使う", "On") : TR("使わない", "Off"), 0);
+      cfgRow(2, C_LIST_Y + 2 * C_ROW, drawLangIcon, TR("言語", "Language"), i18n::en ? "English" : "日本語", 6);
+      cfgRow(3, C_LIST_Y + 3 * C_ROW, drawLedIcon, "LED", ledsOn ? TR("使う", "On") : TR("使わない", "Off"), ledsOn ? 4 : 5);
       cfgStrip(1, 0, 0);
       break;
     }
@@ -2083,7 +2103,6 @@ void loop() {
                TR("Volumio を見つけしだい使えます", "Wi-Fi as this Core2"));
     peekTouch();
     // 焼き付き対策：同じ所に同じ絵が出続けないよう、画面全体を 1 点ずつ円を描くようにずらす。
-    // あいた 1 点の縁は、背景の色（上と下の端の色）で塗る
     static const int8_t SHIFT[8][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}};
     const int8_t* d = SHIFT[(t / SHIFT_MS) % 8];
     // 送るのにも 30 ms ほどかかるので、上と下の半分に分けて、その間にも触れているかをのぞく
@@ -2094,11 +2113,14 @@ void loop() {
     canvas.pushSprite(d[0], d[1]);
     M5.Display.clearClipRect();
     peekTouch();
-    uint16_t top = n.reachable ? bg[0] : C_BG, bottom = n.reachable ? bg[H - 1] : C_BG;
-    if (d[0] > 0) M5.Display.fillRect(0, 0, d[0], H, top);
-    if (d[0] < 0) M5.Display.fillRect(W + d[0], 0, -d[0], H, top);
-    if (d[1] > 0) M5.Display.fillRect(0, 0, W, d[1], top);
-    if (d[1] < 0) M5.Display.fillRect(0, H + d[1], W, -d[1], bottom);
+    // あいた 1 点の縁には、その画面の端の 1 列（1 行）をずらさずにもう一度写す。
+    // 前は再生の画面の背景の色で塗っていたため、設定や一覧の画面では、上や右の端に別の色の線が出ていた
+    if (d[0] > 0) { M5.Display.setClipRect(0, 0, d[0], H); canvas.pushSprite(0, d[1]); }
+    if (d[0] < 0) { M5.Display.setClipRect(W + d[0], 0, -d[0], H); canvas.pushSprite(0, d[1]); }
+    if (d[1] > 0) { M5.Display.setClipRect(0, 0, W, d[1]); canvas.pushSprite(d[0], 0); }
+    if (d[1] < 0) { M5.Display.setClipRect(0, H + d[1], W, -d[1]); canvas.pushSprite(d[0], 0); }
+    if (d[0] && d[1]) { M5.Display.setClipRect(d[0] > 0 ? 0 : W - 1, d[1] > 0 ? 0 : H - 1, 1, 1); canvas.pushSprite(0, 0); }   // 角の 1 点
+    M5.Display.clearClipRect();
   }
   delay(5);
 }
