@@ -1,0 +1,2050 @@
+// Encore：M5Stack Core2（＋ M5GO Bottom2）で作る Volumio のリモコン
+//
+//   画面の下の3つの赤い点（触って押すボタン）＝前の曲・再生／一時停止・次の曲
+//   画面のボタン：おまかせ再生（25 曲。直後の6秒だけ「元に戻す」に変わる）・いいね（Volumio のお気に入り）
+//   ジャケットや文字の所を1回たたく＝再生／一時停止、2回たたく＝いいね
+//   画面の下の細い帯の絵をさわっても、赤い点と同じく動く
+//   再生位置のバーを左右になぞる＝曲の途中へ（指を離した所から流す）
+//   ジャケットや文字の所を長押し＝次に流れる曲の一覧（たたいた曲から流す。左の赤い点で戻る）
+//   ハートのボタンを長押し＝いいねした曲からおまかせ（押している間、ボタンのまわりに輪が満ちていく）
+//   横の電源ボタンを短く押す＝画面を消す・つける（6秒押し続けると電源が切れるのは本体の決まり）
+//   左の赤い点を押したまま電源を入れる＝Wi-Fi と Volumio の名前を設定し直す
+//
+// 画面は 320×240 の点。余白は 12 にそろえる（寸法は README の「画面の寸法」）。
+#include <Adafruit_NeoPixel.h>
+#include <ESPmDNS.h>
+#include <M5Unified.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include <esp_heap_caps.h>
+
+#include <algorithm>
+#include <new>
+#include <vector>
+
+#include "volumio.h"
+#include "i18n.h"
+
+namespace i18n {
+bool en = false;   // 画面の言葉を英語にするか（設定の「言語」、本体の記憶の lang）
+}
+
+namespace {
+
+// ---------- 寸法（点） ----------
+constexpr int W = 320, H = 240, M = 12;
+constexpr int HEAD_Y = 6;                                          // 上の帯（字 12）は上 6〜18、ジャケットまでも 6
+constexpr int ART = 140, ART_X = M, ART_Y = 24;
+constexpr int TEXT_X = ART_X + ART + M, TEXT_W = W - M - TEXT_X;   // 164〜308
+// 画面のボタン（おまかせ・いいね）。文字の列（164〜308）に、左・間・右の空きを同じ 24 にして並べる。下はジャケットの下にそろえる
+constexpr int BTN = 36, BTN_Y = ART_Y + ART - BTN, BTN_GAP = (TEXT_W - 2 * BTN) / 3;
+constexpr int BTN_X[2] = {TEXT_X + BTN_GAP, TEXT_X + 2 * BTN_GAP + BTN};   // 188・248
+constexpr int BAR_Y = 176, TIME_Y = 186, RULE_Y = 210, ICON_Y = 225;
+constexpr int ICON_X[3] = {53, 160, 267};                          // 赤い点の真上（画面の3等分の中央）
+
+// ---------- 色 ----------
+constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) { return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3); }
+constexpr uint16_t C_WHITE = rgb(255, 255, 255);
+constexpr uint16_t C_ARTIST = rgb(205, 205, 212);
+constexpr uint16_t C_ALBUM = rgb(140, 140, 150);
+constexpr uint16_t C_SMALL = rgb(195, 195, 200);
+constexpr uint16_t C_TRACK = rgb(80, 80, 92);
+constexpr uint16_t C_BG = rgb(20, 20, 22);       // 探している・設定の画面の背景
+
+// ---------- 明るさと時間 ----------
+constexpr uint8_t BRIGHT = 120, DIM = 30;
+constexpr uint32_t DIM_MS = 120000, OFF_MS = 600000;               // 電池のとき：2分で暗く、10分で消す
+constexpr uint32_t DIM_MS_USB = 300000;                            // USB につないでいるとき：5分で暗く、流れている間は消さない
+constexpr uint32_t OFF_MS_USB_PAUSED = 600000;                     // USB でも、止まったまま 10 分たったら消す（焼き付き対策）
+constexpr uint32_t SHIFT_MS = 120000;                              // 2分ごとに画面全体を 1 点ずらす（焼き付き対策）
+
+M5Canvas canvas(&M5.Display);   // 画面全体を1枚の絵に描いてから写す（ちらつかないように）
+M5Canvas art(&M5.Display);
+uint32_t artVersion = 0;
+uint16_t bg[H];                 // 背景のグラデーション（行ごとの色）
+
+Adafruit_NeoPixel leds(10, 25, NEO_GRB + NEO_KHZ800);   // M5GO Bottom2 の左右5つずつの LED（G25）
+// LED を使うか（設定の「LED」、本体の記憶の led）。M5GO Bottom2 が無い人や、G25 を別のものに使う人は切れる。
+// 切っているときは G25 に何も送らない
+bool ledsOn = true;
+bool ledsBegun = false;
+Preferences prefs;
+String apName;
+
+// 画面の様子
+enum class Screen { Off, Dim, On };
+Screen screen = Screen::On;
+uint32_t lastInput = 0;
+
+// 知らせ
+volumio::Toast toast;
+uint32_t toastUntil = 0;
+
+// 流れる文字
+String shownTitle;
+uint32_t marqueeStart = 0;
+bool marqueeActive = false;
+
+// 振動
+uint32_t vibeUntil = 0;
+
+// LED と電池
+uint32_t sweepUntil = 0;
+// 画面のどこをさわったか
+enum Hit { H_NONE, H_SHUFFLE, H_LIKE, H_TAP, H_SEEK, H_PREV, H_TOGGLE, H_NEXT };
+int seekPreview = -1;    // 再生位置をなぞっている間の秒（-1 はなぞっていない）
+Hit pressed = H_NONE;    // 押している所（光らせる）
+uint32_t tapAt = 0;      // 1回たたいて離した時刻（2回目を待っている間）
+
+// 短いタップの取りこぼし対策。画面を描いて送っている間（1 こま 30〜40 ms）は M5.update() が呼ばれないので、
+// その間に触れて離した短いタップは、M5Unified からは見えない。描く途中で触れているかを直接のぞいておき、
+// 次の M5.update() で押されたことになっていなければ、そこを短くたたいたとみなす
+struct QuickTouch {
+  bool seen = false;
+  int x = 0, y = 0;
+};
+QuickTouch quick;
+uint32_t touchSeenAt = 0;   // M5Unified が最後に触れていると見た時刻（離した直後の名残を、新しいタップと間違えない）
+void peekTouch() {
+  if (quick.seen) return;
+  lgfx::touch_point_t tp;
+  if (M5.Display.getTouch(&tp, 1)) {
+    quick.seen = true;
+    quick.x = tp.x;
+    quick.y = tp.y;
+  }
+}
+constexpr uint32_t DOUBLE_MS = 300;   // 離してからこの間に次を押したら2回たたき
+uint32_t pressAt = 0;    // 押し始めた時刻（長押しを見分ける）
+constexpr uint32_t LONG_MS = 550;     // これより長く押し続けたら長押し
+// 次に流れる曲の一覧
+enum class View { Player, Queue, Settings };
+View view = View::Player;
+uint32_t queueTouchedAt = 0;          // 一覧を最後にさわった時刻
+int queuePressed = -1;                // 一覧で押している行（0〜）、帯の絵は 100〜102
+constexpr int Q_Y = 36, Q_ROW = 43, Q_ROWS = 4;   // 一覧の行：上 36 から 43 ずつ、見えるのは 4 行（208 まで）。見出しは 0〜36
+constexpr int Q_BOTTOM = Q_Y + Q_ROW * Q_ROWS;
+constexpr int Q_STRIP = 100;          // 一覧の下の帯の絵（100〜102）
+volumio::QItem* qItems = nullptr;     // 画面の側の写し（一覧が新しくなったときだけ写し直す）
+int qCount = 0;
+bool qReady = false, qFailed = false;
+uint32_t qVersion = 0;
+int qListPos = -1;                    // 一覧を取ったときの今の曲の位置
+bool qShowing = false;                // 今の曲に合った一覧を出している（行をたたける）
+float qScroll = 0;                    // なぞって送った量（点）
+float qScrollStart = 0;
+bool qDragging = false;
+bool qSwiped = false;                 // この1回の押しで、左右になぞって切り替えた
+float qVel = 0;                       // なぞって離したあとの勢い（点／ミリ秒）。少しずつ弱まりながら送り続ける
+uint32_t qVelAt = 0;
+float qLastScroll = 0;                // 勢いを測るための、少し前の送った量と時刻
+uint32_t qLastAt = 0;
+int flashIcon = 0;       // ジャケットの上に一瞬出す絵（1 再生・2 一時停止・3 いいね・4 いいねを外す）
+uint32_t flashUntil = 0;
+bool lowBattery = false;
+bool onUsb = false;      // USB から電気が来ているか（10秒ごとに見る）
+int batteryLevel = -1;
+
+// ---------- 小さな道具 ----------
+void buzz(uint32_t ms = 60) {
+  M5.Power.setVibration(140);
+  vibeUntil = millis() + ms;
+}
+
+void setScreen(Screen s) {
+  if (s == screen) return;
+  if (s == Screen::Off) {
+    M5.Display.setBrightness(0);
+    M5.Display.sleep();
+  } else {
+    if (screen == Screen::Off) M5.Display.wakeup();
+    M5.Display.setBrightness(s == Screen::Dim ? DIM : BRIGHT);
+  }
+  screen = s;
+  volumio::setSlow(s == Screen::Off);
+  // 画面が出ている間は Wi-Fi の省電力を切る（ジャケットの読み込みが数倍速くなる）。消えたら省電力に戻す
+  WiFi.setSleep(s == Screen::Off);
+  if (s == Screen::On) volumio::pollSoon();
+}
+
+// 操作があったとき。消えている・暗いときは、最初の1回は画面を戻すだけにする
+bool wake() {
+  lastInput = millis();
+  if (screen != Screen::On) {
+    setScreen(Screen::On);
+    return false;
+  }
+  return true;
+}
+
+void showToast(const String& text, const String& sub = "", uint32_t ms = 1600) {
+  toast.text = text;
+  toast.sub = sub;
+  toastUntil = millis() + (sub.length() ? 3000 : ms);
+}
+
+void rgbOf(uint16_t p, uint8_t& r, uint8_t& g, uint8_t& b) {
+  r = ((p >> 11) & 31) * 255 / 31;
+  g = ((p >> 5) & 63) * 255 / 63;
+  b = (p & 31) * 255 / 31;
+}
+
+void recolor() {   // ジャケットの平均の色を暗くして、上下のグラデーションにする
+  uint32_t r = 0, g = 0, b = 0, n = 0;
+  for (int y = 4; y < ART; y += 8)
+    for (int x = 4; x < ART; x += 8) {
+      uint8_t pr, pg, pb;
+      rgbOf(art.readPixel(x, y), pr, pg, pb);
+      r += pr, g += pg, b += pb, n++;
+    }
+  r /= n, g /= n, b /= n;
+  for (int y = 0; y < H; y++) {
+    float k = 0.5f - 0.3f * y / (H - 1);   // 上は 5 割、下は 2 割の明るさ
+    bg[y] = rgb(r * k, g * k, b * k);
+  }
+}
+
+uint16_t lighten(uint16_t c, float k) {   // 背景の色を少し明るくする（区切りの線）
+  uint8_t r, g, b;
+  rgbOf(c, r, g, b);
+  return rgb(r + (255 - r) * k, g + (255 - g) * k, b + (255 - b) * k);
+}
+
+String clockText(uint32_t s) {
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
+  return buf;
+}
+
+// ---------- 字 ----------
+// 本体の日本語の字（lgfxJapanGothicP。IPA フォントを変換したもの）は第1水準の漢字までで、「琲」などの第2水準の漢字が無い
+// （無い字は四角になる）。無い字だけ、第2水準まである efont の同じくらいの大きさの字で描く
+const lgfx::IFont* altFont(const lgfx::IFont* f, int& dy) {
+  dy = 0;
+  if (f == &fonts::lgfxJapanGothicP_12) return &fonts::efontJA_12;
+  if (f == &fonts::lgfxJapanGothicP_16) return &fonts::efontJA_16;
+  if (f == &fonts::lgfxJapanGothicP_20) {
+    dy = 2;                                // 20 の字の行に 16 の字を置くので、上下の真ん中にそろえる
+    return &fonts::efontJA_16;
+  }
+  return nullptr;
+}
+
+// 字があるかは、毎こま何百回も調べるので、最近調べた結果を覚えておく
+bool hasGlyph(const lgfx::IFont* f, uint32_t cp) {
+  if (cp > 0xFFFF) return false;
+  struct Seen {
+    const lgfx::IFont* f;
+    uint16_t cp;
+    bool has;
+  };
+  static Seen seen[512] = {};
+  Seen& e = seen[(cp ^ ((uintptr_t)f >> 4)) & 511];
+  if (e.f == f && e.cp == cp) return e.has;
+  lgfx::FontMetrics m;
+  f->getDefaultMetric(&m);
+  e = {f, (uint16_t)cp, f->updateFontMetric(&m, (uint16_t)cp)};
+  return e.has;
+}
+
+// 文字を「本体の字で描ける所」と「efont で描く所」に分けて、順に渡す（each(切れ端, efont か)）
+template <typename F>
+void eachRun(const String& s, const lgfx::IFont* main, const lgfx::IFont* alt, F each) {
+  String run;
+  bool runAlt = false;
+  const char* p = s.c_str();
+  while (*p) {
+    uint8_t c = *p;
+    int n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    uint32_t cp = n == 1 ? c : n == 2 ? c & 0x1F : n == 3 ? c & 0x0F : c & 0x07;
+    int k = 1;
+    for (; k < n && (p[k] & 0xC0) == 0x80; k++) cp = (cp << 6) | (p[k] & 0x3F);
+    bool useAlt = alt && cp >= 0x80 && !hasGlyph(main, cp) && hasGlyph(alt, cp);
+    if (useAlt != runAlt && run.length()) {
+      each(run, runAlt);
+      run = "";
+    }
+    runAlt = useAlt;
+    for (int j = 0; j < k; j++) run += p[j];
+    p += k;
+  }
+  if (run.length()) each(run, runAlt);
+}
+
+// 今の字（setFont で決めたもの）での幅。無い字は efont の幅で数える
+int textW(const String& s) {
+  const lgfx::IFont* main = canvas.getFont();
+  int dy;
+  const lgfx::IFont* alt = altFont(main, dy);
+  if (!alt) return canvas.textWidth(s);
+  int w = 0;
+  eachRun(s, main, alt, [&](const String& r, bool a) {
+    canvas.setFont(a ? alt : main);
+    w += canvas.textWidth(r);
+  });
+  canvas.setFont(main);
+  return w;
+}
+
+// 左上を (x, y) にして描く。無い字は efont で描く
+void drawText(const String& s, int x, int y) {
+  const lgfx::IFont* main = canvas.getFont();
+  int dy;
+  const lgfx::IFont* alt = altFont(main, dy);
+  canvas.setTextDatum(top_left);
+  if (!alt) {
+    canvas.drawString(s, x, y);
+    return;
+  }
+  eachRun(s, main, alt, [&](const String& r, bool a) {
+    canvas.setFont(a ? alt : main);
+    canvas.drawString(r, x, y + (a ? dy : 0));
+    x += canvas.textWidth(r);
+  });
+  canvas.setFont(main);
+}
+
+// 入りきらない文字は、輪のように流す。1.8秒止まってから左へ流し、後ろに 40 空けて続けた頭が元の位置に来たら、また止まる
+constexpr int MQ_GAP = 40;
+int marqueeOffset(int textW, int boxW) {
+  if (textW <= boxW) return 0;
+  marqueeActive = true;
+  uint32_t cycle = textW + MQ_GAP, run = cycle * 28, total = 1800 + run;   // 1 秒に約 36 点
+  uint32_t ph = (millis() - marqueeStart) % total;
+  return ph < 1800 ? 0 : cycle * (ph - 1800) / run;
+}
+
+// 箱（左 x・幅 boxW）の中に1行を描く。入りきる文字は center なら真ん中、でなければ左に。入りきらない文字は輪のように流す。
+// 字の大きさ・色・上下の位置は呼ぶ側で決めておく（setFont・setTextColor）
+void drawMarquee(const String& s, int x, int y, int boxW, bool center, int clipY, int clipH) {
+  int w = textW(s);
+  canvas.setClipRect(x, clipY, boxW, clipH);
+  if (w <= boxW) {
+    drawText(s, center ? x + (boxW - w) / 2 : x, y);
+  } else {
+    int dx = x - marqueeOffset(w, boxW);
+    drawText(s, dx, y);
+    drawText(s, dx + w + MQ_GAP, y);   // 後ろに続けた2つ目が、流れ終わると頭の位置に来る
+  }
+  canvas.clearClipRect();
+}
+
+void drawLine(const String& s, const lgfx::IFont* font, uint16_t color, int boxY, int boxH, int fontPx) {
+  canvas.setFont(font);
+  canvas.setTextColor(color);
+  // 入りきる文字は列の真ん中に（下のボタンと同じく左右の空きをそろえる）。入りきらない文字は左から流す
+  drawMarquee(s, TEXT_X, boxY + (boxH - fontPx) / 2, TEXT_W, true, boxY, boxH);
+}
+
+// ---------- 絵（白い線と面だけで描く） ----------
+void iconShuffle(int cx, int cy, uint16_t c) {
+  canvas.drawWideLine(cx - 9, cy - 5, cx - 4, cy - 5, 1, c);
+  canvas.drawWideLine(cx - 4, cy - 5, cx + 3, cy + 5, 1, c);
+  canvas.drawWideLine(cx + 3, cy + 5, cx + 7, cy + 5, 1, c);
+  canvas.drawWideLine(cx - 9, cy + 5, cx - 4, cy + 5, 1, c);
+  canvas.drawWideLine(cx - 4, cy + 5, cx + 3, cy - 5, 1, c);
+  canvas.drawWideLine(cx + 3, cy - 5, cx + 7, cy - 5, 1, c);
+  canvas.fillTriangle(cx + 6, cy - 9, cx + 6, cy - 1, cx + 10, cy - 5, c);
+  canvas.fillTriangle(cx + 6, cy + 1, cx + 6, cy + 9, cx + 10, cy + 5, c);
+}
+
+void iconUndo(int cx, int cy, uint16_t c) {
+  canvas.fillArc(cx + 1, cy + 3, 8, 6, 180, 360, c);
+  canvas.fillArc(cx + 1, cy + 3, 8, 6, 0, 40, c);
+  canvas.fillTriangle(cx - 11, cy + 1, cx - 3, cy + 1, cx - 7, cy + 7, c);
+}
+
+void iconBusy(int cx, int cy, uint16_t c) {
+  int a = (millis() / 3) % 360;
+  canvas.fillArc(cx, cy, 8, 6, a, a + 270, c);
+}
+
+void iconPause(int cx, int cy, uint16_t c) {
+  canvas.fillRect(cx - 6, cy - 7, 4, 14, c);
+  canvas.fillRect(cx + 2, cy - 7, 4, 14, c);
+}
+
+void iconPlay(int cx, int cy, uint16_t c) { canvas.fillTriangle(cx - 5, cy - 8, cx - 5, cy + 8, cx + 8, cy, c); }
+
+void iconHeart(int cx, int cy, bool filled, uint16_t c, uint16_t back) {
+  canvas.fillCircle(cx - 4, cy - 3, 5, c);
+  canvas.fillCircle(cx + 4, cy - 3, 5, c);
+  canvas.fillTriangle(cx - 9, cy - 1, cx + 9, cy - 1, cx, cy + 8, c);
+  if (filled) return;
+  canvas.fillCircle(cx - 4, cy - 3, 3, back);
+  canvas.fillCircle(cx + 4, cy - 3, 3, back);
+  canvas.fillTriangle(cx - 6, cy - 1, cx + 6, cy - 1, cx, cy + 5, back);
+}
+
+void iconWifi(int x, int y, uint16_t c) { canvas.fillArc(x, y, 0, 9, 225, 315, c); }   // 扇の要が (x, y)
+
+void iconBattery(int x, int y, int level, bool low, uint16_t c) {
+  canvas.drawRoundRect(x, y, 21, 11, 2, c);
+  canvas.fillRect(x + 21, y + 3, 2, 5, c);
+  int w = level < 0 ? 0 : max(2, 17 * level / 100);
+  canvas.fillRect(x + 2, y + 2, w, 7, low ? rgb(255, 90, 95) : c);
+}
+
+void iconPrev(int cx, int cy, uint16_t c) {
+  canvas.fillTriangle(cx + 1, cy - 7, cx + 1, cy + 7, cx - 7, cy, c);
+  canvas.fillTriangle(cx + 9, cy - 7, cx + 9, cy + 7, cx + 1, cy, c);
+}
+
+void iconBack(int cx, int cy, uint16_t c) {   // 戻る（左向きの矢印）
+  canvas.fillTriangle(cx - 9, cy, cx - 2, cy - 7, cx - 2, cy + 7, c);
+  canvas.fillRect(cx - 3, cy - 2, 12, 4, c);
+}
+
+void iconNext(int cx, int cy, uint16_t c) {
+  canvas.fillTriangle(cx - 1, cy - 7, cx - 1, cy + 7, cx + 7, cy, c);
+  canvas.fillTriangle(cx - 9, cy - 7, cx - 9, cy + 7, cx - 1, cy, c);
+}
+
+// ---------- 画面 ----------
+// 幅 maxW に入りきらない文字は、後ろを「…」にして縮める（今の字で数える）
+// 「…」で囲まれた名前があるとき（「アルバム名」を流します など）は、囲みの中だけを縮めて、後ろの言葉は残す
+String fitText(const String& s, int maxW) {
+  if (textW(s) <= maxW) return s;
+  String head, t = s, tail;
+  int open = s.indexOf("「"), close = s.lastIndexOf("」");
+  if (open < 0) {                           // 英語のとき（Playing “アルバム名” など）
+    open = s.indexOf("“");
+    close = s.lastIndexOf("”");
+  }
+  if (open >= 0 && close > open) {
+    head = s.substring(0, open + 3);        // 「 も “ も 3 バイト
+    t = s.substring(open + 3, close);
+    tail = s.substring(close);
+  }
+  while (t.length()) {
+    int i = t.length() - 1;                 // 最後の1字（UTF-8 の続きのバイトは飛ばす）を消す
+    while (i > 0 && (t[i] & 0xC0) == 0x80) i--;
+    t.remove(i);
+    String cand = head + t + "…" + tail;
+    if (textW(cand) <= maxW) return cand;
+  }
+  return head + "…" + tail;
+}
+
+void drawToast() {
+  if (millis() >= toastUntil) return;
+  constexpr uint16_t back = rgb(245, 245, 247), ink = rgb(23, 23, 26);
+  // 枠は画面の左右 12 より内側に収める（中の余白は左右 16）。長いアルバム名などは後ろを「…」にする
+  constexpr int maxText = W - 2 * M - 32;
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  String text = fitText(toast.text, maxText);
+  int w1 = textW(text), w2 = 0;
+  String sub;
+  if (toast.sub.length()) {
+    canvas.setFont(&fonts::lgfxJapanGothicP_12);
+    sub = fitText(toast.sub, maxText);
+    w2 = textW(sub);
+  }
+  int w = max(w1, w2);
+  w += 32;
+  int h = 12 + 20 + (toast.sub.length() ? 6 + 12 : 0) + 12;
+  // 画面の上のほう（ジャケットと曲名の上）に出す。真ん中だと、画面のおまかせ・いいねのボタン（上 128〜164）を隠して、
+  // 「6秒以内に元に戻せます」と出ている間に元に戻すボタンが見えなくなるため。知らせの上からでも、下のボタンは押せる
+  int x = (W - w) / 2, y = ART_Y + 6;
+  canvas.fillRoundRect(x, y, w, h, 6, back);
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  canvas.setTextColor(ink);
+  drawText(text, (W - w1) / 2, y + 12 + 2);
+  if (toast.sub.length()) {
+    canvas.setFont(&fonts::lgfxJapanGothicP_12);
+    canvas.setTextColor(rgb(85, 85, 92));
+    drawText(sub, (W - w2) / 2, y + 12 + 20 + 6);
+  }
+}
+
+// 全面の知らせ（Volumio を探している・Wi-Fi の設定）。全体を上下の真ん中に置く
+void drawFull(bool wifiIcon, const String& title, const String& l1, const String& l2) {
+  canvas.fillScreen(C_BG);
+  int top = (H - (32 + 16 + 24 + 8 + 22 + 22)) / 2;
+  if (wifiIcon) {
+    canvas.fillArc(W / 2, top + 32, 0, 24, 225, 315, C_WHITE);
+  } else {
+    int a = (millis() / 3) % 360;
+    canvas.fillArc(W / 2, top + 16, 16, 13, 0, 360, rgb(70, 70, 74));
+    canvas.fillArc(W / 2, top + 16, 16, 13, a, a + 90, C_WHITE);
+  }
+  canvas.setTextDatum(top_center);
+  canvas.setFont(&fonts::lgfxJapanGothicP_20);
+  canvas.setTextColor(C_WHITE);
+  canvas.drawString(title, W / 2, top + 32 + 16 + 2);
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  canvas.setTextColor(rgb(190, 190, 194));
+  canvas.drawString(l1, W / 2, top + 32 + 16 + 24 + 8 + 3);
+  canvas.drawString(l2, W / 2, top + 32 + 16 + 24 + 8 + 22 + 3);
+}
+
+void drawPlayer(const volumio::Now& n) {
+  marqueeActive = false;
+  for (int y = 0; y < H; y++) canvas.drawFastHLine(0, y, W, bg[y]);
+
+  // 上の帯（上 6〜18）
+  canvas.setFont(&fonts::lgfxJapanGothicP_12);
+  canvas.setTextColor(C_SMALL);
+  canvas.setTextDatum(top_left);
+  canvas.drawString("Volumio", M, HEAD_Y);
+  iconBattery(W - M - 23, HEAD_Y + 1, batteryLevel, lowBattery, C_SMALL);
+  iconWifi(W - M - 23 - 6 - 7, HEAD_Y + 11, C_SMALL);
+
+  // ジャケット（角の丸み 6。角の外は背景の色で塗る）
+  art.pushSprite(&canvas, ART_X, ART_Y);
+  for (int dy = 0; dy < 6; dy++)
+    for (int dx = 0; dx < 6; dx++) {
+      int ox = 6 - dx, oy = 6 - dy;
+      if (ox * ox + oy * oy <= 36) continue;
+      canvas.drawPixel(ART_X + dx, ART_Y + dy, bg[ART_Y + dy]);
+      canvas.drawPixel(ART_X + ART - 1 - dx, ART_Y + dy, bg[ART_Y + dy]);
+      canvas.drawPixel(ART_X + dx, ART_Y + ART - 1 - dy, bg[ART_Y + ART - 1 - dy]);
+      canvas.drawPixel(ART_X + ART - 1 - dx, ART_Y + ART - 1 - dy, bg[ART_Y + ART - 1 - dy]);
+    }
+
+  // 曲名・アーティスト・アルバム（3行 72 点を、ジャケットの上からボタンの上 4 までの真ん中に）
+  if (n.title != shownTitle) {
+    shownTitle = n.title;
+    marqueeStart = millis();
+  }
+  int y = ART_Y + (BTN_Y - 4 - ART_Y - 72) / 2;
+  drawLine(n.title.length() ? n.title : String(TR("曲が選ばれていません", "No song selected")), &fonts::lgfxJapanGothicP_20, C_WHITE, y, 24, 20);
+  drawLine(n.artist, &fonts::lgfxJapanGothicP_16, C_ARTIST, y + 30, 20, 16);
+  drawLine(n.album, &fonts::lgfxJapanGothicP_16, C_ALBUM, y + 52, 20, 16);
+
+  // 画面のボタン：おまかせ（直後の6秒は「元に戻す」）・いいね
+  for (int i = 0; i < 2; i++) {
+    int cx = BTN_X[i] + BTN / 2, cy = BTN_Y + BTN / 2;
+    canvas.fillCircle(cx, cy, BTN / 2, lighten(bg[cy], pressed == H_SHUFFLE + i ? 0.32f : 0.14f));
+  }
+  int sx = BTN_X[0] + BTN / 2, hx = BTN_X[1] + BTN / 2, by = BTN_Y + BTN / 2;
+  if (volumio::busy()) iconBusy(sx, by, C_WHITE);
+  else if (millis() < volumio::undoUntil()) iconUndo(sx, by, C_WHITE);
+  else iconShuffle(sx, by, C_WHITE);
+  iconHeart(hx, by, n.liked, C_WHITE, lighten(bg[by], pressed == H_LIKE ? 0.32f : 0.14f));
+  // ハートを押し続けている間、まわりに輪が満ちていく（満ちたら、いいねした曲からおまかせ）
+  uint32_t held = millis() - pressAt;
+  if (pressed == H_LIKE && held > 150) {
+    float k = min(1.0f, (held - 150) / float(LONG_MS - 150));
+    canvas.fillArc(hx, by, BTN / 2 + 4, BTN / 2 + 2, 270, 270 + 360 * k, C_WHITE);
+  }
+
+  // 再生位置（取ったあとは手元で進めて見せる）
+  uint32_t pos = n.seekMs / 1000;
+  if (n.playing) pos = (n.seekMs + (millis() - n.fetchedAt)) / 1000;
+  if (n.durationS) pos = min(pos, n.durationS);
+  if (seekPreview >= 0) pos = seekPreview;   // なぞっている間は、指の所を出す
+  canvas.fillRoundRect(M, BAR_Y, W - 2 * M, 4, 2, C_TRACK);
+  if (n.durationS) canvas.fillRoundRect(M, BAR_Y, (W - 2 * M) * pos / n.durationS, 4, 2, C_WHITE);
+  if (seekPreview >= 0 && n.durationS) canvas.fillCircle(M + (W - 2 * M) * pos / n.durationS, BAR_Y + 2, 6, C_WHITE);
+  canvas.setFont(&fonts::lgfxJapanGothicP_12);
+  canvas.setTextColor(C_SMALL);
+  canvas.setTextDatum(top_left);
+  canvas.drawString(clockText(pos), M, TIME_Y);
+  canvas.setTextDatum(top_right);
+  canvas.drawString(n.durationS ? clockText(n.durationS) : String("--:--"), W - M, TIME_Y);
+
+  // 下の細い帯（赤い点の真上に絵だけ）
+  canvas.drawFastHLine(0, RULE_Y, W, lighten(bg[RULE_Y], 0.12f));
+  if (pressed >= H_PREV) canvas.fillCircle(ICON_X[pressed - H_PREV], ICON_Y, 14, lighten(bg[ICON_Y], 0.24f));
+  iconPrev(ICON_X[0], ICON_Y, C_WHITE);
+  if (n.playing) iconPause(ICON_X[1], ICON_Y, C_WHITE);
+  else iconPlay(ICON_X[1], ICON_Y, C_WHITE);
+  iconNext(ICON_X[2], ICON_Y, C_WHITE);
+
+  // たたいたときの合図：ジャケットの真ん中に一瞬、大きな絵を出す
+  if (millis() < flashUntil) {
+    int cx = ART_X + ART / 2, cy = ART_Y + ART / 2;
+    canvas.fillCircle(cx, cy, 28, rgb(24, 24, 28));
+    if (flashIcon == 1) canvas.fillTriangle(cx - 8, cy - 13, cx - 8, cy + 13, cx + 13, cy, C_WHITE);
+    if (flashIcon == 2) {
+      canvas.fillRect(cx - 10, cy - 12, 7, 24, C_WHITE);
+      canvas.fillRect(cx + 3, cy - 12, 7, 24, C_WHITE);
+    }
+    if (flashIcon >= 3) {
+      canvas.fillCircle(cx - 7, cy - 5, 8, C_WHITE);
+      canvas.fillCircle(cx + 7, cy - 5, 8, C_WHITE);
+      canvas.fillTriangle(cx - 15, cy - 2, cx + 15, cy - 2, cx, cy + 14, C_WHITE);
+      if (flashIcon == 4) {   // 外したときは中を抜く
+        uint16_t d = rgb(24, 24, 28);
+        canvas.fillCircle(cx - 7, cy - 5, 5, d);
+        canvas.fillCircle(cx + 7, cy - 5, 5, d);
+        canvas.fillTriangle(cx - 11, cy - 2, cx + 11, cy - 2, cx, cy + 10, d);
+      }
+    }
+  }
+
+  drawToast();
+}
+
+// ---------- 長押しの一覧（次に流れる曲・アルバム） ----------
+// 上の 0〜32 は「次の曲」「アルバム」の切り替え。画面の左半分・右半分がそれぞれの押せる所（字 16 と数 12、今のほうに下線）。
+// 次の曲は、上 32 から 44 ずつ 4 行。下の細い帯は 戻る・再生／一時停止・次の曲。
+// 行は、左 12 に 36 角の小さなジャケット（上下 4 空ける）、その右 10 から名前 16 とアーティスト 12。
+// アルバムは、88 角のジャケットを 3 列（左右 12・間 16）に並べ、その下 4 にアルバム名 12（入りきらなければ輪のように流す）。
+// 1 段は 116（ジャケット 88・名前の箱 16・下の空き 12）で、上下になぞって送る。
+// ジャケットは見えている所から、読めたものから出る（読むのは別のタスク。まだのときは無地の四角）
+constexpr int Q_THUMB = 36, Q_TEXT_X = M + Q_THUMB + 10;
+constexpr int A_COLS = 3, A_COVER = 88, A_GAP = 16, A_ROW = 116, A_PAD = 8;   // A_PAD は一番上の段の上の空き
+constexpr int A_NAME_Y = A_COVER + 4, A_NAME_H = 16;
+enum class QTab { Next, Albums };
+QTab qTab = QTab::Next;
+int aCount = 0;                        // アルバムの数（まだなら 0）
+bool aFailed = false, aRequested = false;
+uint32_t aVersion = 0;
+
+// 一覧の写しを新しくする（変わったときだけ）
+void refreshQueue() {
+  uint32_t v = volumio::queueVersion();
+  if (v != qVersion) {
+    qVersion = v;
+    qReady = volumio::queueSnapshot(qItems, qCount, qFailed, qListPos);
+  }
+  uint32_t av = volumio::albumsVersion();
+  if (av != aVersion) {
+    aVersion = av;
+    aCount = volumio::albumCount(aFailed);
+  }
+}
+
+int rowCount() { return qTab == QTab::Next ? (qShowing ? qCount : 0) : aCount; }
+
+bool rowAt(int i, String& title, String& artist, String& art) {
+  if (qTab == QTab::Albums) return volumio::albumAt(i, title, artist, art);
+  if (!qShowing || i >= qCount) return false;
+  title = qItems[i].title;
+  artist = qItems[i].artist;
+  art = qItems[i].art;
+  return true;
+}
+
+int contentHeight() {
+  int n = rowCount();
+  if (qTab == QTab::Next) return n * Q_ROW;
+  return n ? A_PAD + (n + A_COLS - 1) / A_COLS * A_ROW : 0;
+}
+float maxScroll() { return max(0, contentHeight() - (Q_BOTTOM - Q_Y)); }
+
+int tileX(int i) { return M + (i % A_COLS) * (A_COVER + A_GAP); }
+int tileY(int i) { return Q_Y + A_PAD + (i / A_COLS) * A_ROW - (int)qScroll; }
+
+// 正方形の角を半径 r で丸く見せる（角の外を背景の色で塗る）。上下の見えない所は塗らない
+void roundCorners(int x, int y, int size, int r) {
+  for (int dy = 0; dy < r; dy++)
+    for (int dx = 0; dx < r; dx++) {
+      int ox = r - dx, oy = r - dy;
+      if (ox * ox + oy * oy <= r * r) continue;
+      int ys[2] = {y + dy, y + size - 1 - dy};
+      for (int yy : ys) {
+        if (yy < Q_Y || yy >= Q_BOTTOM) continue;
+        canvas.drawPixel(x + dx, yy, bg[yy]);
+        canvas.drawPixel(x + size - 1 - dx, yy, bg[yy]);
+      }
+    }
+}
+
+// アルバムを開いたら、今流れているアルバムの所まで送って枠で囲む。
+// 今のアルバムは、名前（と、あればアーティスト）が今の曲と同じものを探す。一覧か今の曲が変わったときだけ探し直す
+bool aWantCenter = false;              // 次に描くときに、今のアルバムの所へ送る
+int aCurrent = -1;                     // 今流れているアルバムの番号（無ければ -1）
+String aCurrentKey;                    // 探したときの「一覧の版・アルバム名・アーティスト」
+
+void findCurrentAlbum(const volumio::Now& n) {
+  String key = String(aVersion) + "\n" + n.album + "\n" + n.artist;
+  if (key == aCurrentKey) return;
+  aCurrentKey = key;
+  aCurrent = -1;
+  if (!n.album.length()) return;
+  int nameOnly = -1;
+  for (int i = 0; i < aCount; i++) {
+    String title, artist, art;
+    if (!volumio::albumAt(i, title, artist, art) || title != n.album) continue;
+    if (artist == n.artist) {
+      aCurrent = i;
+      return;
+    }
+    if (nameOnly < 0) nameOnly = i;      // アーティストの書き方が違うときのために、名前だけ合うものも覚えておく
+  }
+  aCurrent = nameOnly;
+}
+
+// ---------- 頭文字で飛ぶ（アルバム） ----------
+// 右の端（幅 16）を上下になぞると、頭文字の区切りへ飛ぶ。真ん中に大きく頭文字を出す。
+// 頭文字は英字は大文字、数字と記号は「#」、かなは あ・か・さ… の行、ほかは「他」。並びは Volumio の一覧のまま
+// （続けて同じ頭文字のアルバムを1つの区切りにする）
+constexpr int A_INDEX_W = 16;
+struct Section {
+  int start;
+  String label;
+};
+std::vector<Section> aSections;
+uint32_t aSectionsVersion = 0;
+bool aScrubbing = false;
+String aScrubLabel;
+
+String initialOf(const String& s) {
+  const char* p = s.c_str();
+  while (*p == ' ' || *p == '\t') p++;
+  uint8_t c = *p;
+  if (!c) return "#";
+  if (c < 0x80) {
+    if (isalpha(c)) return String((char)toupper(c));
+    return "#";
+  }
+  int n = c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+  uint32_t cp = n == 2 ? c & 0x1F : n == 3 ? c & 0x0F : c & 0x07;
+  for (int k = 1; k < n && p[k]; k++) cp = (cp << 6) | (p[k] & 0x3F);
+  if (cp >= 0xFF21 && cp <= 0xFF3A) return String((char)('A' + cp - 0xFF21));   // 全角の英字
+  if (cp >= 0xFF41 && cp <= 0xFF5A) return String((char)('A' + cp - 0xFF41));
+  if (cp >= 0xFF10 && cp <= 0xFF19) return "#";
+  if (cp >= 0x30A1 && cp <= 0x30F6) cp -= 0x60;                                   // カタカナはひらがなに
+  if (cp >= 0x3041 && cp <= 0x3096) {
+    static const char* rows[][2] = {{"ぁあぃいぅうぇえぉおゔ", "あ"}, {"かがきぎくぐけげこごゕゖ", "か"}, {"さざしじすずせぜそぞ", "さ"},
+                                    {"ただちぢっつづてでとど", "た"}, {"なにぬねの", "な"}, {"はばぱひびぴふぶぷへべぺほぼぽ", "は"},
+                                    {"まみむめも", "ま"}, {"ゃやゅゆょよ", "や"}, {"らりるれろ", "ら"}, {"ゎわゐゑをん", "わ"}};
+    char u[4] = {(char)(0xE0 | (cp >> 12)), (char)(0x80 | ((cp >> 6) & 0x3F)), (char)(0x80 | (cp & 0x3F)), 0};
+    for (auto& r : rows)
+      if (strstr(r[0], u)) return r[1];
+  }
+  return TR("他", "…");
+}
+
+void buildSections() {
+  if (aSectionsVersion == aVersion) return;
+  aSectionsVersion = aVersion;
+  aSections.clear();
+  for (int i = 0; i < aCount; i++) {
+    String title, artist, art;
+    if (!volumio::albumAt(i, title, artist, art)) continue;
+    String l = initialOf(title);
+    if (aSections.empty() || aSections.back().label != l) aSections.push_back({i, l});
+  }
+}
+
+// 右の端の高さ（上 Q_Y〜Q_BOTTOM）から区切りを選んで、その最初のアルバムの段まで送る
+void scrubTo(int y) {
+  buildSections();
+  if (aSections.empty()) return;
+  int k = constrain((y - Q_Y) * (int)aSections.size() / (Q_BOTTOM - Q_Y), 0, (int)aSections.size() - 1);
+  const Section& sec = aSections[k];
+  if (sec.label != aScrubLabel) buzz(15);
+  aScrubLabel = sec.label;
+  qScroll = constrain((float)((sec.start / A_COLS) * A_ROW), 0.0f, maxScroll());
+  qVel = 0;
+}
+
+void setTab(QTab t) {
+  if (t == qTab) return;
+  qTab = t;
+  qScroll = 0;
+  aWantCenter = t == QTab::Albums;
+  marqueeStart = millis();                 // アルバム名は止まったところから流し始める
+  if (t == QTab::Albums && !aRequested) {   // 初めて見るときに取ってもらう（10 分覚える）
+    aRequested = true;
+    volumio::requestAlbums();
+  }
+}
+
+void drawQueue(const volumio::Now& n) {
+  marqueeActive = false;
+  refreshQueue();
+  // 曲が替わると作業の側が取り直すので、それまでは「読み込んでいます」
+  bool showing = qReady && !qFailed && qListPos == n.position;
+  if (showing != qShowing && qTab == QTab::Next) qScroll = 0;
+  qShowing = showing;
+  // 離したあとの勢いで送り続ける（弱まって止まるか、端に着いたら止める）
+  if (qVel != 0 && !qDragging) {
+    uint32_t now = millis();
+    uint32_t dt = min<uint32_t>(now - qVelAt, 100);
+    qVelAt = now;
+    qScroll += qVel * dt;
+    qVel *= powf(0.996f, dt);
+    if (fabsf(qVel) < 0.03f || qScroll <= 0 || qScroll >= maxScroll()) qVel = 0;
+  }
+  if (qTab == QTab::Albums && aCount) {
+    findCurrentAlbum(n);
+    if (aWantCenter) {                      // 今のアルバムの段が、見える所の真ん中あたりに来るように
+      aWantCenter = false;
+      if (aCurrent >= 0) qScroll = A_PAD + (aCurrent / A_COLS) * A_ROW - ((Q_BOTTOM - Q_Y) - A_ROW) / 2;
+    }
+  }
+  qScroll = constrain(qScroll, 0.0f, maxScroll());
+  for (int y = 0; y < H; y++) canvas.drawFastHLine(0, y, W, bg[y]);
+
+  // 見出し：左半分「次の曲」、右半分「アルバム」。名前 16 のあとに数 12。今のほうは白で、下に細い線（左右 12 空ける）
+  int count = rowCount();
+  const char* names[2] = {TR("次の曲", "Up next"), TR("アルバム", "Albums")};
+  int counts[2] = {qShowing ? qCount : 0, aCount};
+  for (int k = 0; k < 2; k++) {
+    bool on = (int)qTab == k;
+    String num = counts[k] ? String(counts[k]) + (k == 0 && counts[k] >= volumio::kQueueMax ? "〜" : "") : String("");
+    canvas.setFont(&fonts::lgfxJapanGothicP_16);
+    int w1 = canvas.textWidth(names[k]);
+    canvas.setFont(&fonts::lgfxJapanGothicP_12);
+    int w2 = num.length() ? canvas.textWidth(num) + 6 : 0;
+    int x0 = k * (W / 2) + (W / 2 - w1 - w2) / 2;
+    canvas.setTextDatum(top_left);
+    canvas.setFont(&fonts::lgfxJapanGothicP_16);
+    canvas.setTextColor(on ? C_WHITE : C_ALBUM);
+    canvas.drawString(names[k], x0, 10);
+    if (w2) {
+      canvas.setFont(&fonts::lgfxJapanGothicP_12);
+      canvas.setTextColor(on ? C_SMALL : C_ALBUM);
+      canvas.drawString(num, x0 + w1 + 6, 14);
+    }
+    if (on) canvas.fillRect(k * (W / 2) + M, 32, W / 2 - 2 * M, 2, C_WHITE);
+  }
+
+  // 中身が無いときの言葉
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  canvas.setTextColor(C_WHITE);
+  bool failed = qTab == QTab::Next ? (qReady && qFailed) : aFailed;
+  bool loading = qTab == QTab::Next ? !qShowing : aCount == 0 && !aFailed;
+  if (failed) {
+    canvas.drawString(qTab == QTab::Next ? TR("一覧をもらえませんでした", "Couldn't load the queue")
+                                         : TR("アルバムをもらえませんでした", "Couldn't load albums"),
+                      W / 2, 104);
+    canvas.setFont(&fonts::lgfxJapanGothicP_12);
+    canvas.setTextColor(C_SMALL);
+    canvas.drawString(TR("長押しし直すと、もう一度もらいに行きます", "Long-press again to retry"), W / 2, 128);
+  } else if (loading) {
+    int a = (millis() / 3) % 360;
+    canvas.fillArc(W / 2, 100, 10, 8, a, a + 270, C_SMALL);
+    canvas.drawString(TR("読み込んでいます", "Loading"), W / 2, 132);
+  } else if (!count) {
+    canvas.drawString(TR("この先の曲はありません", "Nothing queued after this"), W / 2, 114);
+  }
+
+  // 中身（見えている所だけ描く）。上 32〜208 の外ははみ出さない
+  constexpr int kWant = 12;
+  String arts[kWant];
+  int nArts = 0;
+  canvas.setClipRect(0, Q_Y, W, Q_BOTTOM - Q_Y);
+  if (qTab == QTab::Next) {
+    int first = max(0, (int)qScroll / Q_ROW);
+    for (int i = first; i < count && i <= first + Q_ROWS + 1; i++) {
+      String title, artist, art;
+      if (!rowAt(i, title, artist, art)) continue;
+      if (nArts < kWant) arts[nArts++] = art;
+      int y = Q_Y + i * Q_ROW - (int)qScroll;
+      if (y >= Q_BOTTOM) continue;            // その先の行は、ジャケットを先に読んでもらうだけ
+      if (queuePressed == i && !qDragging) canvas.fillRect(0, y, W, Q_ROW, lighten(bg[constrain(y + Q_ROW / 2, 0, H - 1)], 0.16f));
+      canvas.drawFastHLine(M, y + Q_ROW - 1, W - 2 * M, C_TRACK);
+      int ty = y + (Q_ROW - Q_THUMB) / 2;
+      if (!volumio::drawThumb(art, canvas, M, ty, Q_THUMB)) canvas.fillRect(M, ty, Q_THUMB, Q_THUMB, C_TRACK);
+      canvas.setTextDatum(top_left);
+      canvas.setFont(&fonts::lgfxJapanGothicP_16);
+      canvas.setTextColor(C_WHITE);
+      int top = max(Q_Y, y), bottom = min(Q_BOTTOM, y + Q_ROW), tw = W - M - Q_TEXT_X - 4;
+      // 曲名は入りきらなければ輪のように流す（アーティストは切る）
+      drawMarquee(title.length() ? title : String(TR("（名前なし）", "(untitled)")), Q_TEXT_X, y + 5, tw, false, top, bottom - top);
+      canvas.setClipRect(Q_TEXT_X, top, tw, bottom - top);
+      canvas.setFont(&fonts::lgfxJapanGothicP_12);
+      canvas.setTextColor(C_ALBUM);
+      drawText(artist, Q_TEXT_X, y + 25);
+      canvas.setClipRect(0, Q_Y, W, Q_BOTTOM - Q_Y);
+    }
+  } else {
+    int firstRow = max(0, ((int)qScroll - A_PAD) / A_ROW);
+    for (int i = firstRow * A_COLS; i < count && i < (firstRow + 4) * A_COLS; i++) {   // 見えている段と、その先の1段
+      String title, artist, art;
+      if (!rowAt(i, title, artist, art)) continue;
+      if (nArts < kWant) arts[nArts++] = art;
+      int x = tileX(i), y = tileY(i);
+      if (y >= Q_BOTTOM) continue;            // その先の段は、ジャケットを先に読んでもらうだけ
+      if (queuePressed == i && !qDragging)
+        canvas.fillRoundRect(x - 6, y - 6, A_COVER + 12, A_NAME_Y + A_NAME_H + 10, 8, lighten(bg[constrain(y + A_COVER / 2, 0, H - 1)], 0.16f));
+      if (!volumio::drawThumb(art, canvas, x, y, A_COVER)) canvas.fillRect(x, y, A_COVER, A_COVER, C_TRACK);
+      if (!(queuePressed == i && !qDragging)) roundCorners(x, y, A_COVER, 6);
+      if (i == aCurrent) {                  // 今流れているアルバム：ジャケットのまわり 3 に白い枠（太さ 2）
+        canvas.drawRoundRect(x - 3, y - 3, A_COVER + 6, A_COVER + 6, 8, C_WHITE);
+        canvas.drawRoundRect(x - 4, y - 4, A_COVER + 8, A_COVER + 8, 9, C_WHITE);
+      }
+      canvas.setFont(&fonts::lgfxJapanGothicP_12);
+      canvas.setTextColor(C_WHITE);
+      int ny = y + A_NAME_Y, top = max(Q_Y, ny), bottom = min(Q_BOTTOM, ny + A_NAME_H);
+      if (bottom > top) drawMarquee(title.length() ? title : String(TR("（名前なし）", "(untitled)")), x, ny + 2, A_COVER, true, top, bottom - top);
+      canvas.setClipRect(0, Q_Y, W, Q_BOTTOM - Q_Y);
+    }
+  }
+  // 送れるときは、右の端に今どのあたりかを細い棒で出す
+  if (maxScroll() > 0) {
+    int vis = Q_BOTTOM - Q_Y, track = vis - 8, bar = max(16, track * vis / contentHeight());
+    int top = Q_Y + 4 + (int)((track - bar) * qScroll / maxScroll());
+    canvas.fillRoundRect(W - 5, top, 3, bar, 1, (aScrubbing && qTab == QTab::Albums) ? C_WHITE : C_SMALL);
+  }
+  // 頭文字で飛んでいる間は、真ん中に大きく頭文字を出す（56 角、角の丸み 8）
+  if (aScrubbing && qTab == QTab::Albums && aScrubLabel.length()) {
+    int bx = (W - 56) / 2, by = Q_Y + (Q_BOTTOM - Q_Y - 56) / 2;
+    canvas.fillRoundRect(bx, by, 56, 56, 8, rgb(245, 245, 247));
+    canvas.setFont(&fonts::lgfxJapanGothicP_32);
+    canvas.setTextColor(rgb(23, 23, 26));
+    canvas.setTextDatum(middle_center);
+    canvas.drawString(aScrubLabel, W / 2, by + 28 + 1);
+  }
+  canvas.clearClipRect();
+  if (nArts) volumio::wantThumbs(arts, nArts);
+
+  canvas.drawFastHLine(0, RULE_Y, W, lighten(bg[RULE_Y], 0.12f));
+  if (queuePressed >= Q_STRIP) canvas.fillCircle(ICON_X[queuePressed - Q_STRIP], ICON_Y, 14, lighten(bg[ICON_Y], 0.24f));
+  iconBack(ICON_X[0], ICON_Y, C_WHITE);
+  if (n.playing) iconPause(ICON_X[1], ICON_Y, C_WHITE);
+  else iconPlay(ICON_X[1], ICON_Y, C_WHITE);
+  iconNext(ICON_X[2], ICON_Y, C_WHITE);
+  drawToast();
+}
+
+void openQueue(const volumio::Now& n) {
+  view = View::Queue;
+  queueTouchedAt = millis();
+  queuePressed = -1;
+  qScroll = 0;
+  qDragging = false;
+  qTab = QTab::Next;                       // 開くときは、いつも「次の曲」から
+  if (aFailed) aRequested = false;         // アルバムをもらえなかったあとなら、次に見るときにもう一度
+  refreshQueue();
+  // 曲が替わったときに先に取ってあれば、すぐ出る。無い・古い・もらえなかったときだけ取りに行く
+  if (!(qReady && !qFailed && qListPos == n.position)) volumio::requestQueue();
+  Serial.printf("[encore] 次に流れる曲の一覧を開いた（今の曲は %d 番目）\n", n.position);
+}
+
+void closeQueue() {
+  view = View::Player;
+  queuePressed = -1;
+}
+
+// ---------- LED（M5GO Bottom2） ----------
+uint32_t ledShown[10];
+
+void updateLeds(const volumio::Now& n) {
+  if (!ledsOn) return;
+  if (!ledsBegun) {
+    leds.begin();
+    ledsBegun = true;
+  }
+  uint32_t t = millis();
+  uint32_t want[10] = {0};
+  auto wave = [&](uint32_t period) { return 0.5f - 0.5f * cosf(2 * PI * (t % period) / period); };   // 0〜1
+  if (screen == Screen::Off || (screen == Screen::Dim && !onUsb)) {
+    // 画面が消えているとき、電池で画面が暗いときは光らせない（電池を減らさないため）
+  } else if (t < sweepUntil) {                       // おまかせ開始：白い光が端から端へ流れる
+    float head = 1.0f - (sweepUntil - t) / 900.0f;   // 0→1
+    for (int i = 0; i < 10; i++) {
+      float d = fabsf((i % 5) / 4.0f - head);
+      uint8_t v = d < 0.35f ? 160 * (1 - d / 0.35f) : 0;
+      want[i] = leds.Color(v, v, v);
+    }
+  } else if (lowBattery) {                           // 電池が少ない：赤の点滅
+    uint8_t v = 90 * wave(1200);
+    for (auto& w : want) w = leds.Color(v, 0, 0);
+  } else if (!n.reachable) {                         // つながらない：橙の点滅
+    float k = wave(2000);
+    for (auto& w : want) w = leds.Color(110 * k, 60 * k, 0);
+  } else if (n.liked) {                              // いいね済み：白くゆっくり呼吸（電池のときは半分の明るさ）
+    uint8_t v = onUsb ? 12 + 48 * wave(3200) : 6 + 24 * wave(3200);
+    for (auto& w : want) w = leds.Color(v, v, v);
+  }
+  bool changed = false;
+  for (int i = 0; i < 10; i++)
+    if (want[i] != ledShown[i]) {
+      ledShown[i] = want[i];
+      leds.setPixelColor(i, want[i]);
+      changed = true;
+    }
+  if (changed) leds.show();   // 変わったときだけ送る（Wi-Fi と重なって色が乱れるのを減らす）
+}
+
+// ---------- おまかせ ----------
+void doShuffle() {
+  sweepUntil = millis() + 900;
+  volumio::shuffle();
+  showToast(TR("おまかせで選んでいます", "Picking songs"), "", 4000);
+}
+
+// ---------- 操作 ----------
+Hit hitAt(int x, int y) {
+  for (int i = 0; i < 2; i++)   // 画面のボタン（押せる所はまわり 4 広い）
+    if (x >= BTN_X[i] - 4 && x < BTN_X[i] + BTN + 4 && y >= BTN_Y - 4 && y < BTN_Y + BTN + 4) return Hit(H_SHUFFLE + i);
+  if (y >= RULE_Y) return x < W / 3 ? H_PREV : x < W * 2 / 3 ? H_TOGGLE : H_NEXT;   // 下の細い帯の絵
+  if (y >= BTN_Y + BTN + 4) return H_SEEK;  // 再生位置のバーと時間の所（168〜210）
+  bool art = x >= ART_X && x < ART_X + ART && y >= ART_Y && y < ART_Y + ART;
+  bool text = x >= TEXT_X && y >= ART_Y && y < BTN_Y - 4;
+  return art || text ? H_TAP : H_NONE;
+}
+
+void flash(int icon) {
+  flashIcon = icon;
+  flashUntil = millis() + 600;
+}
+
+void doTransport(Hit h, const volumio::Now& n) {
+  buzz(40);
+  if (h == H_PREV) volumio::prev();
+  if (h == H_NEXT) volumio::next();
+  if (h == H_TOGGLE) volumio::togglePlay();
+}
+
+// 一覧の上でさわった所：行は 0〜、帯の絵は 100〜102、見出しは 200（次の曲）・201（アルバム）、ほかは -1
+constexpr int Q_TAB = 200;
+int queueHit(int x, int y) {
+  if (y >= RULE_Y) return x < W / 3 ? Q_STRIP : x < W * 2 / 3 ? Q_STRIP + 1 : Q_STRIP + 2;
+  if (y < Q_Y) return x < W / 2 ? Q_TAB : Q_TAB + 1;   // 見出し：画面の左半分と右半分
+  if (y >= Q_BOTTOM) return -1;
+  if (qTab == QTab::Next) {
+    int i = (y - Q_Y + (int)qScroll) / Q_ROW;
+    return i < rowCount() ? i : -1;
+  }
+  // アルバム：ジャケットと名前のまわり 8（間の空きの半分）までを、そのアルバムの押せる所にする
+  int cy = y - Q_Y - A_PAD + (int)qScroll, cx = x - M + A_GAP / 2;
+  if (cy < -A_GAP / 2 || cx < 0) return -1;
+  int col = cx / (A_COVER + A_GAP), row = (cy + A_GAP / 2) / A_ROW;
+  if (col >= A_COLS) return -1;
+  int i = row * A_COLS + col;
+  return i < rowCount() ? i : -1;
+}
+
+// 一覧：上下になぞると送る（8 点より動いたら、なぞったとみなし、行は選ばない）。たたいた行から流す
+void readQueueInput(const volumio::Now& n) {
+  bool a = M5.BtnA.wasClicked(), b = M5.BtnB.wasClicked(), c = M5.BtnC.wasClicked();
+  const auto& t = M5.Touch.getDetail();
+  if (a || b || c || t.isPressed()) queueTouchedAt = millis();
+  if (a || b || c) {
+    if (!wake()) return;
+    buzz(40);
+    if (a) closeQueue();
+    if (b) volumio::togglePlay();
+    if (c) volumio::next();
+    return;
+  }
+  // アルバムで右の端を押したら、頭文字で飛ぶ（行やパネルは選ばない）
+  if (t.wasPressed() && qTab == QTab::Albums && aCount > A_COLS * 2 && t.x >= W - A_INDEX_W && t.y >= Q_Y &&
+      t.y < Q_BOTTOM) {
+    if (!wake()) return;                     // 暗いときの1回目は、画面を戻すだけ
+    aScrubbing = true;
+    aWantCenter = false;
+    aScrubLabel = "";
+    queuePressed = -1;
+    scrubTo(t.y);
+    return;
+  }
+  if (aScrubbing) {
+    if (t.isPressed()) scrubTo(t.y);
+    if (t.wasReleased() || !t.isPressed()) aScrubbing = false;
+    return;
+  }
+  if (t.wasPressed() && t.base_y < H) {
+    queuePressed = wake() ? queueHit(t.x, t.y) : -1;
+    qScrollStart = qScroll;
+    qDragging = false;
+    if (qVel != 0) queuePressed = -1;       // 勢いで送っている途中に触ったら、止めるだけ（行は選ばない）
+    qVel = 0;
+    qLastScroll = qScroll;
+    qLastAt = millis();
+  }
+  // 一覧を左右に大きくなぞると、「次の曲」と「アルバム」を切り替える（見出しをたたかなくてよい）
+  if (t.isPressed() && !qDragging && t.base_y >= Q_Y && t.base_y < Q_BOTTOM && !qSwiped) {
+    int dx = t.x - t.base_x, dy = t.y - t.base_y;
+    if (abs(dx) > 60 && abs(dx) > abs(dy) * 2) {
+      qSwiped = true;
+      queuePressed = -1;
+      buzz(30);
+      setTab(dx < 0 ? QTab::Albums : QTab::Next);
+    }
+  }
+  if (t.wasReleased()) qSwiped = false;
+  if (t.isPressed() && !qSwiped && t.base_y >= Q_Y && t.base_y < Q_BOTTOM && rowCount()) {
+    int dy = t.y - t.base_y;
+    if (abs(dy) > 8 && abs(dy) >= abs(t.x - t.base_x)) qDragging = true;
+    if (qDragging) {
+      aWantCenter = false;                   // 自分で送り始めたら、今のアルバムへは飛ばない
+      qScroll = constrain(qScrollStart - dy, 0.0f, maxScroll());
+      uint32_t now = millis();
+      if (now - qLastAt >= 15) {            // 速さを少しならして測る
+        float v = (qScroll - qLastScroll) / (now - qLastAt);
+        qVel = 0.7f * v + 0.3f * qVel;
+        qLastScroll = qScroll;
+        qLastAt = now;
+      }
+    }
+  }
+  if (t.wasReleased() && queuePressed >= 0) {
+    int h = queuePressed;
+    queuePressed = -1;
+    if (qDragging) {
+      qDragging = false;
+      if (millis() - qLastAt > 80) qVel = 0;   // 止めてから離したときは、勢いをつけない
+      qVelAt = millis();
+      return;
+    }
+    if (queueHit(t.x, t.y) != h) return;
+    if (h >= Q_TAB) {                       // 見出し：切り替える
+      buzz(30);
+      setTab(h == Q_TAB ? QTab::Next : QTab::Albums);
+      return;
+    }
+    if (!n.reachable) {
+      buzz(140);
+      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      return;
+    }
+    buzz(40);
+    if (h == Q_STRIP) closeQueue();
+    if (h == Q_STRIP + 1) volumio::togglePlay();
+    if (h == Q_STRIP + 2) volumio::next();
+    if (h < Q_STRIP && qTab == QTab::Next && qShowing && h < qCount) {
+      volumio::playAt(qItems[h].index);   // たたいた曲から流して、元の画面に戻る
+      closeQueue();
+    }
+    if (h < Q_STRIP && qTab == QTab::Albums && h < aCount) {
+      sweepUntil = millis() + 900;
+      volumio::playAlbum(h);              // たたいたアルバムを1曲目から流して、元の画面に戻る
+      showToast(TR("アルバムを流す用意をしています", "Getting the album ready"), "", 4000);
+      closeQueue();
+    }
+  }
+  if (t.wasReleased() && qDragging) {     // 行の外から始めてなぞったときも、同じく勢いをつける
+    qDragging = false;
+    if (millis() - qLastAt > 80) qVel = 0;
+    qVelAt = millis();
+  }
+}
+
+// ---------- 設定（Core2 の画面だけで済ませる） ----------
+// 真ん中の赤い点の長押しで開く。Wi-Fi が無いまま起動したときは、はじめから Wi-Fi を選ぶ画面になる（戻れない）。
+// 題 16（上 12〜28）、一覧は上 40 から 40 ずつ 4 行（200 まで）、下は同じ細い帯（左・真ん中・右の絵。赤い点と同じ働き）。
+// パスワードの画面は、入れる欄（上 36〜64）と、28×30 のキーを 4 段（上 72 から 34 ずつ）、帯は 左＝文字の種類・真ん中＝つなぐ・右＝1字消す（長押しで全部）。
+// パスワードは Core2 の中（ESP32 の Wi-Fi の記憶）にだけ残り、プログラムやリポジトリには入らない。
+String volumioName();
+String savedIpOf();
+
+enum class Cfg { Menu, Scan, Wifi, Pass, Join, VolScan, Vol };
+Cfg cfgView = Cfg::Menu;
+bool cfgFirst = false;                 // Wi-Fi が無いまま起動した（戻れない）
+struct Net {
+  String ssid;
+  int rssi;
+  bool lock;
+};
+std::vector<Net> nets;
+struct VolDev {
+  String name, ip;
+};
+std::vector<VolDev> vols;
+String passBuf;                        // 入れている途中のパスワード（つないだら消す）
+int kbMode = 0;                        // 0 abc・1 ABC・2 123
+bool passShow = false;
+uint32_t lastKeyAt = 0;
+String joinSsid, oldSsid, oldPass;     // 失敗したら元の Wi-Fi に戻すため
+uint32_t joinAt = 0;
+float cfgScroll = 0, cfgScrollStart = 0;
+bool cfgDragging = false;
+int cfgPressed = -1;                   // 行 0〜、キー 100〜、帯 300〜302、欄の目 400、題の戻る 401
+uint32_t cfgStepAt = 0;
+constexpr int C_LIST_Y = 40, C_ROW = 40, C_ROWS = 4;
+constexpr int K_Y = 72, K_ROW = 34, K_W = 28, K_H = 30, K_GAP = 2, K_SPACE = 178;
+const char* KEYS[3][4] = {{"qwertyuiop", "asdfghjkl", "zxcvbnm", "-_.@ "},
+                          {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM", "-_.@ "},
+                          {"1234567890", "-/:;()$&@\"", ".,?!'#%*+=", "_\\|~<>[]{}"}};
+const char* MODE_NEXT[3] = {"ABC", "123", "abc"};
+constexpr uint16_t C_KEY = rgb(52, 52, 58), C_KEY_ON = rgb(110, 110, 118), C_LINE = rgb(40, 40, 44);
+
+void cfgGo(Cfg v) {
+  cfgView = v;
+  cfgScroll = 0;
+  cfgPressed = -1;
+  cfgStepAt = millis();
+}
+
+void openSettings(bool first) {
+  cfgFirst = first;
+  view = View::Settings;
+  if (first) {
+    WiFi.mode(WIFI_STA);
+    WiFi.scanNetworks(true);
+    cfgGo(Cfg::Scan);
+  } else {
+    cfgGo(Cfg::Menu);
+  }
+}
+
+void closeSettings() {
+  view = View::Player;
+  passBuf = "";
+  oldPass = "";
+}
+
+// --- 小さな絵 ---
+void icWifi(int cx, int cy, int level, uint16_t c) {   // 扇の要が下（cx, cy+6）。強さ 1〜3
+  uint16_t dim = rgb(80, 80, 86);
+  canvas.fillArc(cx, cy + 6, 0, 3, 225, 315, c);
+  canvas.fillArc(cx, cy + 6, 6, 8, 225, 315, level >= 2 ? c : dim);
+  canvas.fillArc(cx, cy + 6, 11, 13, 225, 315, level >= 3 ? c : dim);
+}
+void icLock(int cx, int cy, uint16_t c) {
+  canvas.fillRoundRect(cx - 5, cy - 1, 10, 8, 1, c);
+  canvas.fillArc(cx, cy - 2, 3, 4, 180, 360, c);
+  canvas.fillRect(cx - 4, cy - 2, 1, 2, c);
+  canvas.fillRect(cx + 3, cy - 2, 1, 2, c);
+}
+void icChevron(int cx, int cy, uint16_t c) {
+  canvas.drawWideLine(cx - 2, cy - 5, cx + 3, cy, 1, c);
+  canvas.drawWideLine(cx + 3, cy, cx - 2, cy + 5, 1, c);
+}
+void icCheck(int cx, int cy, uint16_t c) {
+  canvas.drawWideLine(cx - 7, cy, cx - 2, cy + 5, 1.5f, c);
+  canvas.drawWideLine(cx - 2, cy + 5, cx + 7, cy - 5, 1.5f, c);
+}
+void icRefresh(int cx, int cy, uint16_t c) {
+  canvas.fillArc(cx, cy, 7, 5, 30, 300, c);
+  canvas.fillTriangle(cx + 4, cy - 9, cx + 10, cy - 3, cx + 3, cy - 2, c);
+}
+void icDelete(int cx, int cy, uint16_t c) {   // 1字消す（左向きの札と ×）
+  canvas.fillTriangle(cx - 10, cy, cx - 4, cy - 7, cx - 4, cy + 7, c);
+  canvas.fillRect(cx - 4, cy - 7, 14, 14, c);
+  uint16_t b = C_BG;
+  canvas.drawWideLine(cx - 1, cy - 3, cx + 5, cy + 3, 1, b);
+  canvas.drawWideLine(cx + 5, cy - 3, cx - 1, cy + 3, 1, b);
+}
+void icEye(int cx, int cy, bool open, uint16_t c) {
+  canvas.drawEllipse(cx, cy, 8, 5, c);
+  canvas.fillCircle(cx, cy, 2, c);
+  if (!open) canvas.drawWideLine(cx - 7, cy + 6, cx + 7, cy - 6, 1, c);
+}
+void icNote(int cx, int cy, uint16_t c) {
+  canvas.fillCircle(cx - 2, cy + 4, 3, c);
+  canvas.fillRect(cx, cy - 6, 2, 10, c);
+  canvas.fillTriangle(cx + 2, cy - 6, cx + 6, cy - 3, cx + 2, cy - 2, c);
+}
+
+int netLevel(int rssi) { return rssi > -60 ? 3 : rssi > -75 ? 2 : 1; }
+
+void cfgTitle(const String& s, bool back = false) {
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  canvas.setTextColor(C_WHITE);
+  canvas.setTextDatum(top_left);
+  int x = M;
+  if (back) {
+    if (cfgPressed == 401) canvas.fillCircle(M + 8, 20, 12, C_KEY_ON);
+    iconBack(M + 8, 20, C_WHITE);
+    x = M + 24;
+  }
+  canvas.drawString(s, x, 12);
+}
+
+// 下の細い帯。kind：0 なし、1 戻る、2 取り直す、3 つなぐ、4 消す、5 文字の種類（mode に文字）
+void cfgStrip(int l, int m, int r, bool mOff = false) {
+  canvas.drawFastHLine(0, RULE_Y, W, C_LINE);
+  int kinds[3] = {l, m, r};
+  for (int i = 0; i < 3; i++) {
+    int cx = ICON_X[i], cy = ICON_Y;
+    if (!kinds[i]) continue;
+    if (cfgPressed == 300 + i) canvas.fillCircle(cx, cy, 14, C_KEY_ON);
+    uint16_t c = (i == 1 && mOff) ? rgb(80, 80, 86) : C_WHITE;
+    switch (kinds[i]) {
+      case 1: iconBack(cx, cy, c); break;
+      case 2: icRefresh(cx, cy, c); break;
+      case 3: icCheck(cx, cy, c); break;
+      case 4: icDelete(cx, cy, c); break;
+      case 5:
+        canvas.setFont(&fonts::lgfxJapanGothicP_12);
+        canvas.setTextColor(c);
+        canvas.setTextDatum(middle_center);
+        canvas.drawString(MODE_NEXT[kbMode], cx, cy);
+        break;
+      case 6:                                // 言語の切り替え（はじめて設定するとき。もう一方の言語の名前を出す）
+        canvas.setFont(&fonts::lgfxJapanGothicP_12);
+        canvas.setTextColor(c);
+        canvas.setTextDatum(middle_center);
+        canvas.drawString(i18n::en ? "日本語" : "English", cx, cy);
+        break;
+    }
+  }
+}
+
+void cfgCenter(const String& a, const String& b, bool spin) {
+  canvas.setTextDatum(middle_center);
+  int y = 120;
+  if (spin) {
+    int a0 = (millis() / 3) % 360;
+    canvas.fillArc(W / 2, 96, 14, 11, a0, a0 + 270, C_WHITE);
+    y = 132;
+  }
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  canvas.setTextColor(C_WHITE);
+  canvas.drawString(a, W / 2, b.length() ? y - 10 : y);
+  if (b.length()) {
+    canvas.setFont(&fonts::lgfxJapanGothicP_12);
+    canvas.setTextColor(C_SMALL);
+    canvas.drawString(b, W / 2, y + 12);
+  }
+}
+
+// 一覧の 1 行（絵・名前・右に小さく・右端に印）
+void cfgRow(int i, int y, void (*icon)(int, int), const String& name, const String& small, int mark) {
+  if (cfgPressed == i && !cfgDragging) canvas.fillRect(0, y, W, C_ROW, C_KEY);
+  canvas.drawFastHLine(M, y + C_ROW - 1, W - 2 * M, C_LINE);
+  if (icon) icon(M + 8, y + C_ROW / 2);
+  canvas.setFont(&fonts::lgfxJapanGothicP_12);
+  int sw = small.length() ? canvas.textWidth(small) + 8 : 0;
+  int right = W - M - (mark ? 20 : 0);
+  canvas.setTextColor(C_SMALL);
+  canvas.setTextDatum(middle_right);
+  if (sw) canvas.drawString(small, right, y + C_ROW / 2);
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  canvas.setTextColor(C_WHITE);
+  canvas.setTextDatum(middle_left);
+  canvas.setClipRect(M + 26, y, right - sw - (M + 26), C_ROW);
+  canvas.drawString(name, M + 26, y + C_ROW / 2);
+  canvas.clearClipRect();
+  if (mark == 1) icChevron(W - M - 6, y + C_ROW / 2, C_SMALL);
+  if (mark == 2) icCheck(W - M - 8, y + C_ROW / 2, C_WHITE);
+  if (mark == 3) icLock(W - M - 8, y + C_ROW / 2, C_SMALL);
+}
+
+int netShown = 0;   // 一覧に並べている Wi-Fi の行の数
+void drawNetIcon(int cx, int cy);
+int drawNetIdx = 0;
+void drawNetIcon(int cx, int cy) { icWifi(cx, cy, netLevel(nets[drawNetIdx].rssi), C_WHITE); }
+void drawVolIcon(int cx, int cy) { icNote(cx, cy, C_WHITE); }
+void drawWifiMenuIcon(int cx, int cy) { icWifi(cx, cy, 3, C_WHITE); }
+void drawLangIcon(int cx, int cy) {         // 言語：丸の中に「A」
+  canvas.drawCircle(cx, cy, 9, C_WHITE);
+  canvas.setFont(&fonts::lgfxJapanGothicP_12);
+  canvas.setTextColor(C_WHITE);
+  canvas.setTextDatum(middle_center);
+  canvas.drawString("A", cx, cy + 1);
+}
+void drawLedIcon(int cx, int cy) {          // LED：横に並んだ3つの点
+  for (int i = -1; i <= 1; i++) canvas.fillCircle(cx + i * 6, cy, 2, ledsOn ? C_WHITE : C_SMALL);
+}
+
+// 言語を切り替えて、本体の記憶に残す
+void toggleLang() {
+  i18n::en = !i18n::en;
+  prefs.putUChar("lang", i18n::en ? 1 : 0);
+}
+
+// キーの位置（段 r の k 番目）
+void keyRect(int r, int k, int& x, int& y, int& w) {
+  const char* row = KEYS[kbMode][r];
+  int n = strlen(row), total = 0;
+  for (int i = 0; i < n; i++) total += (row[i] == ' ' ? K_SPACE : K_W) + (i ? K_GAP : 0);
+  x = (W - total) / 2;
+  for (int i = 0; i < k; i++) x += (row[i] == ' ' ? K_SPACE : K_W) + K_GAP;
+  w = row[k] == ' ' ? K_SPACE : K_W;
+  y = K_Y + r * K_ROW;
+}
+
+void drawSettings() {
+  canvas.fillScreen(C_BG);
+  int listH = C_ROWS * C_ROW;
+  switch (cfgView) {
+    case Cfg::Menu: {
+      cfgTitle(TR("設定", "Settings"));
+      cfgRow(0, C_LIST_Y, drawWifiMenuIcon, "Wi-Fi", WiFi.isConnected() ? WiFi.SSID() : String(TR("つながっていません", "Not connected")), 1);
+      cfgRow(1, C_LIST_Y + C_ROW, drawVolIcon, "Volumio", volumioName(), 1);
+      cfgRow(2, C_LIST_Y + 2 * C_ROW, drawLangIcon, TR("言語", "Language"), i18n::en ? "English" : "日本語", 0);
+      cfgRow(3, C_LIST_Y + 3 * C_ROW, drawLedIcon, "LED", ledsOn ? TR("使う", "On") : TR("使わない", "Off"), 0);
+      cfgStrip(1, 0, 0);
+      break;
+    }
+    case Cfg::Scan:
+      cfgTitle(cfgFirst ? TR("Wi-Fi を選んでください", "Choose Wi-Fi") : "Wi-Fi");
+      cfgCenter(TR("近くの Wi-Fi を探しています", "Looking for Wi-Fi nearby"), "", true);
+      cfgStrip(cfgFirst ? 6 : 1, 0, 0);
+      break;
+    case Cfg::Wifi: {
+      cfgTitle(cfgFirst ? TR("Wi-Fi を選んでください", "Choose Wi-Fi") : "Wi-Fi");
+      if (nets.empty()) cfgCenter(TR("Wi-Fi が見つかりませんでした", "No Wi-Fi found"), TR("真ん中で探し直せます", "Tap the middle to search again"), false);
+      canvas.setClipRect(0, C_LIST_Y, W, listH);
+      int first = (int)cfgScroll / C_ROW;
+      for (int i = first; i < (int)nets.size() && i <= first + C_ROWS; i++) {
+        drawNetIdx = i;
+        bool cur = !cfgFirst && WiFi.isConnected() && nets[i].ssid == WiFi.SSID();
+        cfgRow(i, C_LIST_Y + i * C_ROW - (int)cfgScroll, drawNetIcon, nets[i].ssid, "", cur ? 2 : nets[i].lock ? 3 : 0);
+        canvas.setClipRect(0, C_LIST_Y, W, listH);
+      }
+      canvas.clearClipRect();
+      if ((int)nets.size() > C_ROWS) {   // 送れるときは右の端に細い棒
+        int track = listH - 8, bar = max(16, track * C_ROWS / (int)nets.size());
+        int top = C_LIST_Y + 4 + (int)((track - bar) * cfgScroll / ((nets.size() - C_ROWS) * C_ROW));
+        canvas.fillRoundRect(W - 5, top, 3, bar, 1, C_SMALL);
+      }
+      cfgStrip(cfgFirst ? 6 : 1, 2, 0);
+      break;
+    }
+    case Cfg::Pass: {
+      cfgTitle(i18n::en ? "Password for " + joinSsid : joinSsid + " のパスワード", true);
+      // 入れる欄：打った直後の 1 字だけ 0.9 秒見せ、ほかは ● にする（目の絵で全部見せる）
+      canvas.fillRoundRect(M, 36, W - 2 * M, 28, 6, C_KEY);
+      String shown;
+      if (passShow) {
+        shown = passBuf;
+      } else {
+        bool peek = millis() - lastKeyAt < 900 && passBuf.length();
+        for (int i = 0; i < (int)passBuf.length() - (peek ? 1 : 0); i++) shown += "●";
+        if (peek) shown += passBuf.substring(passBuf.length() - 1);
+      }
+      canvas.setFont(&fonts::lgfxJapanGothicP_16);
+      canvas.setTextColor(C_WHITE);
+      int fieldW = W - 2 * M - 16 - 32;
+      int tw = canvas.textWidth(shown);
+      canvas.setClipRect(M + 8, 36, fieldW, 28);
+      canvas.setTextDatum(middle_left);
+      int tx = M + 8 + min(0, fieldW - 2 - tw);   // 長くなったら後ろが見えるように
+      canvas.drawString(shown, tx, 50);
+      if ((millis() / 500) % 2 == 0) canvas.fillRect(tx + tw + 1, 42, 1, 16, C_WHITE);
+      canvas.clearClipRect();
+      if (cfgPressed == 400) canvas.fillCircle(W - M - 16, 50, 12, C_KEY_ON);
+      icEye(W - M - 16, 50, !passShow, C_SMALL);
+      // キー
+      for (int r = 0; r < 4; r++) {
+        const char* row = KEYS[kbMode][r];
+        for (int k = 0; row[k]; k++) {
+          int x, y, w;
+          keyRect(r, k, x, y, w);
+          canvas.fillRoundRect(x, y, w, K_H, 6, cfgPressed == 100 + r * 20 + k ? C_KEY_ON : C_KEY);
+          canvas.setTextDatum(middle_center);
+          canvas.setTextColor(C_WHITE);
+          if (row[k] == ' ') {
+            canvas.setFont(&fonts::lgfxJapanGothicP_12);
+            canvas.drawString("space", x + w / 2, y + K_H / 2);
+          } else {
+            canvas.setFont(&fonts::lgfxJapanGothicP_16);
+            char ch[2] = {row[k], 0};
+            canvas.drawString(ch, x + w / 2, y + K_H / 2);
+          }
+        }
+      }
+      cfgStrip(5, 3, 4, passBuf.length() < 8);
+      break;
+    }
+    case Cfg::Join:
+      cfgTitle("Wi-Fi");
+      if (i18n::en) cfgCenter("Connecting to", joinSsid, true);
+      else cfgCenter(joinSsid + " に", TR("つないでいます", "Connecting"), true);
+      cfgStrip(0, 0, 0);
+      break;
+    case Cfg::VolScan:
+      cfgTitle("Volumio");
+      cfgCenter(TR("同じ Wi-Fi の Volumio を", "Looking for Volumio"), TR("探しています", "on the same Wi-Fi"), true);
+      cfgStrip(1, 0, 0);
+      break;
+    case Cfg::Vol: {
+      cfgTitle("Volumio");
+      if (vols.empty()) cfgCenter(TR("Volumio が見つかりませんでした", "No Volumio found"), TR("真ん中で探し直せます", "Tap the middle to search again"), false);
+      String cur = volumioName();
+      for (int i = 0; i < (int)vols.size() && i < C_ROWS; i++)
+        cfgRow(i, C_LIST_Y + i * C_ROW, drawVolIcon, vols[i].name, vols[i].ip, vols[i].name == cur ? 2 : 0);
+      cfgStrip(1, 2, 0);
+      break;
+    }
+  }
+  drawToast();
+}
+
+// --- 動き（探す・つなぐ。画面を止めないよう、ループのたびに少しずつ進める） ---
+void settingsStep() {
+  uint32_t t = millis();
+  if (cfgView == Cfg::Scan) {
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_FAILED) {
+      WiFi.scanNetworks(true);             // 探しそこねたら、もう一度
+    } else if (n >= 0) {
+      nets.clear();
+      for (int i = 0; i < n; i++) {
+        String s = WiFi.SSID(i);
+        if (!s.length()) continue;
+        bool dup = false;
+        for (auto& e : nets)
+          if (e.ssid == s) {                // 同じ名前は強いほうだけ
+            dup = true;
+            e.rssi = max(e.rssi, (int)WiFi.RSSI(i));
+          }
+        if (!dup) nets.push_back({s, (int)WiFi.RSSI(i), WiFi.encryptionType(i) != WIFI_AUTH_OPEN});
+      }
+      std::sort(nets.begin(), nets.end(), [](const Net& a, const Net& b) { return a.rssi > b.rssi; });
+      WiFi.scanDelete();
+      cfgGo(Cfg::Wifi);
+    }
+  } else if (cfgView == Cfg::Join) {
+    wl_status_t st = WiFi.status();
+    if (st == WL_CONNECTED) {
+      Serial.printf("[encore] %s につながった（%s）\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
+      showToast(i18n::en ? "Connected to " + joinSsid : joinSsid + " につながりました",
+                cfgFirst ? TR("Volumio は自動で見つけます", "Volumio will be found automatically") : "");
+      passBuf = "";
+      oldPass = "";
+      closeSettings();
+    } else if (t - joinAt > 15000 || (t - joinAt > 3000 && (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL))) {
+      Serial.printf("[encore] %s につなげなかった（%d）\n", joinSsid.c_str(), (int)st);
+      if (oldSsid.length()) WiFi.begin(oldSsid.c_str(), oldPass.c_str());   // 元の Wi-Fi に戻す
+      showToast(TR("つなげませんでした", "Couldn't connect"), TR("パスワードを確かめてください", "Check the password"));
+      cfgGo(Cfg::Pass);
+    }
+  } else if (cfgView == Cfg::VolScan && t - cfgStepAt > 300) {
+    // mDNS で _Volumio._tcp を探す（数秒かかる。その前に「探しています」を一度出してある）
+    vols.clear();
+    int n = MDNS.queryService("Volumio", "tcp");
+    for (int i = 0; i < n && (int)vols.size() < C_ROWS; i++) {
+      String h = MDNS.hostname(i);
+      if (h.endsWith(".local")) h.remove(h.length() - 6);
+      vols.push_back({h, MDNS.IP(i).toString()});
+    }
+    cfgGo(Cfg::Vol);
+  }
+}
+
+void startJoin(const Net& net) {
+  joinSsid = net.ssid;
+  oldSsid = WiFi.isConnected() ? WiFi.SSID() : String("");
+  oldPass = oldSsid.length() ? WiFi.psk() : String("");
+  WiFi.disconnect();
+  WiFi.begin(net.ssid.c_str(), net.lock ? passBuf.c_str() : nullptr);
+  joinAt = millis();
+  cfgGo(Cfg::Join);
+}
+
+// --- さわる・押す ---
+int settingsHit(int x, int y) {
+  if (y >= RULE_Y) return 300 + (x < W / 3 ? 0 : x < W * 2 / 3 ? 1 : 2);
+  if (cfgView == Cfg::Pass) {
+    if (y < 32 && x < M + 32) return 401;
+    if (y >= 36 && y < 64 && x >= W - M - 32) return 400;
+    for (int r = 0; r < 4; r++)
+      for (int k = 0; KEYS[kbMode][r][k]; k++) {
+        int kx, ky, kw;
+        keyRect(r, k, kx, ky, kw);
+        if (x >= kx - 1 && x < kx + kw + 1 && y >= ky - 2 && y < ky + K_H + 2) return 100 + r * 20 + k;
+      }
+    return -1;
+  }
+  if (y >= C_LIST_Y && y < C_LIST_Y + C_ROWS * C_ROW) {
+    int i = (y - C_LIST_Y + (int)cfgScroll) / C_ROW;
+    int count = cfgView == Cfg::Menu ? 4 : cfgView == Cfg::Wifi ? (int)nets.size() : cfgView == Cfg::Vol ? (int)vols.size() : 0;
+    return i < count ? i : -1;
+  }
+  return -1;
+}
+
+// 帯（赤い点と同じ）：i は 0 左・1 真ん中・2 右
+void settingsStrip(int i, bool longPress) {
+  switch (cfgView) {
+    case Cfg::Menu:
+      if (i == 0) closeSettings();
+      break;
+    case Cfg::Scan:
+    case Cfg::VolScan:
+      if (i == 0 && cfgFirst && cfgView == Cfg::Scan) toggleLang();
+      else if (i == 0 && !cfgFirst) cfgGo(Cfg::Menu);
+      break;
+    case Cfg::Wifi:
+      if (i == 0 && cfgFirst) toggleLang();
+      else if (i == 0 && !cfgFirst) cfgGo(Cfg::Menu);
+      if (i == 1) {
+        WiFi.scanNetworks(true);
+        cfgGo(Cfg::Scan);
+      }
+      break;
+    case Cfg::Vol:
+      if (i == 0) cfgGo(Cfg::Menu);
+      if (i == 1) cfgGo(Cfg::VolScan);
+      break;
+    case Cfg::Pass:
+      if (i == 0) kbMode = (kbMode + 1) % 3;
+      if (i == 1 && passBuf.length() >= 8) {
+        Net n{joinSsid, 0, true};
+        startJoin(n);
+      }
+      if (i == 2) {
+        if (longPress) passBuf = "";
+        else if (passBuf.length()) passBuf.remove(passBuf.length() - 1);
+      }
+      break;
+    case Cfg::Join:
+      break;
+  }
+}
+
+void settingsTap(int h) {
+  if (h >= 300) return settingsStrip(h - 300, false);
+  if (cfgView == Cfg::Menu) {
+    if (h == 0) {
+      WiFi.scanNetworks(true);
+      cfgGo(Cfg::Scan);
+    }
+    if (h == 1) cfgGo(Cfg::VolScan);
+    if (h == 2) toggleLang();
+    if (h == 3) {
+      ledsOn = !ledsOn;
+      prefs.putUChar("led", ledsOn ? 1 : 0);
+      if (!ledsOn && ledsBegun) {           // 消してから、もう送らない
+        leds.clear();
+        leds.show();
+        for (auto& v : ledShown) v = 0;
+      }
+    }
+  } else if (cfgView == Cfg::Wifi && h >= 0 && h < (int)nets.size()) {
+    joinSsid = nets[h].ssid;
+    passBuf = "";
+    kbMode = 0;
+    passShow = false;
+    if (nets[h].lock) cfgGo(Cfg::Pass);
+    else startJoin(nets[h]);
+  } else if (cfgView == Cfg::Vol && h >= 0 && h < (int)vols.size()) {
+    prefs.putString("volumio", vols[h].name);
+    prefs.putString("ip", vols[h].ip);
+    volumio::setTarget(vols[h].name, vols[h].ip);
+    showToast(i18n::en ? "Using " + vols[h].name : vols[h].name + " を使います");
+    closeSettings();
+  } else if (cfgView == Cfg::Pass) {
+    if (h == 401) cfgGo(Cfg::Wifi);
+    if (h == 400) passShow = !passShow;
+    if (h >= 100 && h < 200) {
+      int r = (h - 100) / 20, k = (h - 100) % 20;
+      if (passBuf.length() < 63) {
+        passBuf += KEYS[kbMode][r][k];
+        lastKeyAt = millis();
+        if (kbMode == 1) kbMode = 0;        // 大文字は 1 字だけ（スマホと同じ）
+      }
+    }
+  }
+}
+
+void readSettingsInput() {
+  bool a = M5.BtnA.wasClicked(), b = M5.BtnB.wasClicked(), c = M5.BtnC.wasClicked(), cHold = M5.BtnC.wasHold();
+  if (a || b || c || cHold) {
+    if (!wake()) return;
+    buzz(30);
+    if (a) settingsStrip(0, false);
+    if (b) settingsStrip(1, false);
+    if (c) settingsStrip(2, false);
+    if (cHold) settingsStrip(2, true);
+    return;
+  }
+  const auto& t = M5.Touch.getDetail();
+  if (t.wasPressed() && t.base_y < H) {
+    cfgPressed = wake() ? settingsHit(t.x, t.y) : -1;
+    cfgScrollStart = cfgScroll;
+    cfgDragging = false;
+  }
+  // 一覧は上下になぞって送る（Wi-Fi の一覧だけ、4 行より多いとき）
+  if (t.isPressed() && cfgView == Cfg::Wifi && (int)nets.size() > C_ROWS && t.base_y >= C_LIST_Y && t.base_y < RULE_Y) {
+    int dy = t.y - t.base_y;
+    if (abs(dy) > 8) cfgDragging = true;
+    if (cfgDragging) cfgScroll = constrain(cfgScrollStart - dy, 0.0f, float((nets.size() - C_ROWS) * C_ROW));
+  }
+  // 右の帯（消す）の長押しで全部消す
+  if (cfgPressed == 302 && cfgView == Cfg::Pass && t.isPressed() && t.isHolding()) {
+    cfgPressed = -1;
+    buzz(60);
+    passBuf = "";
+  }
+  if (t.wasReleased() && cfgPressed >= 0) {
+    int h = cfgPressed;
+    cfgPressed = -1;
+    if (cfgDragging) {
+      cfgDragging = false;
+      return;
+    }
+    if (settingsHit(t.x, t.y) != h) return;
+    buzz(20);
+    settingsTap(h);
+  }
+  if (t.wasReleased()) cfgDragging = false;
+}
+
+// 画面のボタン（おまかせ・いいね・前・再生／一時停止・次）を動かす
+void runHit(Hit h, const volumio::Now& n) {
+  if (!n.reachable) {
+    buzz(140);
+    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    return;
+  }
+  if (h == H_SHUFFLE) {
+    buzz();
+    if (millis() < volumio::undoUntil()) volumio::undo();
+    else if (!volumio::busy()) doShuffle();
+  } else if (h == H_LIKE) {
+    buzz();
+    volumio::toggleLike();
+  } else {
+    doTransport(h, n);
+  }
+}
+
+// ジャケットや文字の所を2回たたく：いいね
+void likeByDoubleTap(const volumio::Now& n) {
+  if (!n.reachable) {
+    buzz(140);
+    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    return;
+  }
+  buzz();
+  flash(n.liked ? 4 : 3);
+  volumio::toggleLike();
+}
+
+void readInput(const volumio::Now& n) {
+  // 横の電源ボタン：短く押すと画面を消す・つける
+  if (M5.BtnPWR.wasClicked()) {
+    lastInput = millis();
+    setScreen(screen == Screen::Off ? Screen::On : Screen::Off);
+  }
+  if (view == View::Queue) {
+    readQueueInput(n);
+    return;
+  }
+  if (view == View::Settings) {
+    readSettingsInput();
+    return;
+  }
+
+  // 真ん中の赤い点の長押し：設定
+  if (M5.BtnB.wasHold()) {
+    if (!wake()) return;
+    buzz(80);
+    openSettings(false);
+    return;
+  }
+
+  // 画面の下の3つ：前の曲・再生／一時停止・次の曲
+  bool a = M5.BtnA.wasClicked(), b = M5.BtnB.wasClicked(), c = M5.BtnC.wasClicked();
+  if (a || b || c) {
+    if (!wake()) return;
+    if (!n.reachable) {
+      buzz(140);
+      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      return;
+    }
+    buzz(40);
+    if (a) volumio::prev();
+    if (b) volumio::togglePlay();
+    if (c) volumio::next();
+  }
+
+  // 画面に触れる
+  //   ボタンと細い帯の絵：押した所を光らせ、離したときに同じ所の上なら動かす
+  //   ジャケットと文字の所：1回たたくと再生／一時停止（2回目が来ないのを 0.3 秒待つ）、
+  //   離してから 0.3 秒以内にもう一度押すと、その場でいいね
+  const auto& t = M5.Touch.getDetail();
+  // 描いている間だけ触れていた短いタップ（M5Unified からは見えなかったもの）を、たたいたことにする
+  if (quick.seen && millis() - touchSeenAt > 150 && !t.isPressed() && !t.wasPressed() && !t.wasReleased() && !a && !b &&
+      !c && !M5.BtnA.isPressed() &&
+      !M5.BtnB.isPressed() && !M5.BtnC.isPressed() && pressed == H_NONE) {
+    int qx = quick.x, qy = quick.y;
+    quick.seen = false;
+    if (!wake()) return;
+    if (qy >= H) {                         // 画面の下の3つ（前の曲・再生／一時停止・次の曲）
+      if (!n.reachable) {
+        buzz(140);
+        showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+        return;
+      }
+      buzz(40);
+      int k = constrain(qx * 3 / W, 0, 2);
+      if (k == 0) volumio::prev();
+      else if (k == 1) volumio::togglePlay();
+      else volumio::next();
+      return;
+    }
+    Hit h = hitAt(qx, qy);
+    if (h == H_TAP) {
+      if (tapAt && millis() - tapAt < DOUBLE_MS) {
+        tapAt = 0;
+        likeByDoubleTap(n);
+      } else {
+        tapAt = millis();
+      }
+    } else if (h != H_NONE && h != H_SEEK) {
+      runHit(h, n);
+    }
+    return;
+  }
+  if (t.wasPressed() && t.base_y < H) {
+    pressed = wake() ? hitAt(t.x, t.y) : H_NONE;
+    pressAt = millis();
+    if (pressed == H_TAP && tapAt && millis() - tapAt < DOUBLE_MS) {
+      tapAt = 0;
+      pressed = H_NONE;
+      likeByDoubleTap(n);
+    }
+  }
+  // 再生位置：なぞっている間は指の所を出し、離したらそこへ飛ぶ
+  if (pressed == H_SEEK && n.durationS) {
+    if (t.isPressed()) {
+      float k = constrain((t.x - M) / float(W - 2 * M), 0.0f, 1.0f);
+      seekPreview = (int)(k * n.durationS);
+    }
+    if (t.wasReleased()) {
+      pressed = H_NONE;
+      if (n.reachable && seekPreview >= 0) {
+        buzz(30);
+        volumio::seek(seekPreview);
+      }
+      seekPreview = -1;
+      return;
+    }
+  } else if (pressed != H_SEEK) {
+    seekPreview = -1;
+  }
+
+  // 長押し：ジャケットや文字の所は次に流れる曲の一覧、ハートのボタンはいいねした曲からおまかせ
+  if ((pressed == H_TAP || pressed == H_LIKE) && t.isPressed() && millis() - pressAt >= LONG_MS &&
+      abs(t.x - t.base_x) < 16 && abs(t.y - t.base_y) < 16) {
+    Hit h = pressed;
+    pressed = H_NONE;                      // 離したときには何もしない
+    if (!n.reachable) {
+      buzz(140);
+      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    } else if (h == H_TAP) {
+      buzz(80);
+      openQueue(n);
+    } else if (!volumio::busy()) {
+      buzz(80);
+      sweepUntil = millis() + 900;
+      volumio::shuffleLiked();
+      showToast(TR("いいねした曲から選んでいます", "Picking from liked songs"), "", 4000);
+    }
+  }
+  if (t.wasReleased() && pressed != H_NONE) {
+    Hit h = pressed;
+    pressed = H_NONE;
+    bool still = abs(t.x - t.base_x) < 16 && abs(t.y - t.base_y) < 16;
+    if (h == H_TAP) {
+      if (still) tapAt = millis();
+      return;
+    }
+    if (hitAt(t.x, t.y) != h) return;
+    runHit(h, n);
+  }
+  if (tapAt && millis() - tapAt >= DOUBLE_MS) {
+    tapAt = 0;
+    if (!n.reachable) {
+      buzz(140);
+      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      return;
+    }
+    flash(n.playing ? 2 : 1);
+    doTransport(H_TOGGLE, n);
+  }
+}
+
+// ---------- 起動と Wi-Fi の設定 ----------
+// 無いキーを読むと記録にエラーが出るので、あるときだけ読む
+String volumioName() { return prefs.isKey("volumio") ? prefs.getString("volumio") : String("volumio"); }
+String savedIpOf() { return prefs.isKey("ip") ? prefs.getString("ip") : String(""); }
+
+void splash(const char* line) {
+  canvas.fillScreen(C_BG);
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::lgfxJapanGothicP_24);
+  canvas.setTextColor(C_WHITE);
+  canvas.drawString("Encore", W / 2, H / 2 - 12);
+  canvas.setFont(&fonts::lgfxJapanGothicP_12);
+  canvas.setTextColor(rgb(150, 150, 156));
+  canvas.drawString(line, W / 2, H / 2 + 20);
+  canvas.pushSprite(0, 0);
+}
+
+}  // namespace
+
+const char* resetName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "電源を入れた";
+    case ESP_RST_SW: return "プログラムが再起動した";
+    case ESP_RST_PANIC: return "プログラムが止まった（例外）";
+    case ESP_RST_INT_WDT: return "割り込みの見張りで止まった";
+    case ESP_RST_TASK_WDT: return "作業の見張りで止まった";
+    case ESP_RST_WDT: return "見張りで止まった";
+    case ESP_RST_BROWNOUT: return "電圧が下がった";
+    case ESP_RST_DEEPSLEEP: return "眠りから戻った";
+    default: return "そのほか";
+  }
+}
+
+void setup() {
+  auto cfg = M5.config();
+  cfg.serial_baudrate = 115200;   // M5Unified は、これを決めないと Serial を始めない（[encore] の記録が出なかった）
+  M5.begin(cfg);
+  // 一覧の写しは PSRAM に置く（50 曲分）
+  qItems = (volumio::QItem*)heap_caps_malloc(sizeof(volumio::QItem) * volumio::kQueueMax, MALLOC_CAP_SPIRAM);
+  for (int i = 0; i < volumio::kQueueMax; i++) new (&qItems[i]) volumio::QItem();
+  Serial.printf("\n[encore] 起動。前に止まった理由: %s\n", resetName(esp_reset_reason()));
+  M5.Display.setBrightness(BRIGHT);
+  M5.Power.setVibration(0);
+
+  canvas.setPsram(true);
+  canvas.setColorDepth(16);
+  canvas.createSprite(W, H);
+  art.setPsram(true);
+  art.setColorDepth(16);
+  art.createSprite(ART, ART);
+  art.fillScreen(rgb(48, 48, 56));
+  recolor();
+
+  prefs.begin("encore", false);
+  // 無いキーを読むと記録にエラーが出るので、あるときだけ読む
+  i18n::en = prefs.isKey("lang") && prefs.getUChar("lang") == 1;
+  ledsOn = !prefs.isKey("led") || prefs.getUChar("led") == 1;
+  if (ledsOn) {
+    leds.begin();
+    ledsBegun = true;
+    leds.clear();
+    leds.show();
+  }
+  uint64_t mac = ESP.getEfuseMac();
+  char id[5];
+  snprintf(id, sizeof(id), "%04X", (unsigned)((mac >> 32) & 0xFFFF));
+  apName = String("Encore-") + id;
+
+  // 覚えている Wi-Fi につなぐ（ESP32 の Wi-Fi の記憶。前に別のプログラムでつないだものも使う）。
+  // 10 秒でつながらなければ、Core2 の画面で Wi-Fi を選ぶ（スマホは要らない）。
+  // 真ん中の赤い点を押したまま電源を入れると、つながったあとに設定の画面を開く
+  splash(TR("つないでいます", "Connecting"));
+  WiFi.mode(WIFI_STA);
+  WiFi.begin();
+  bool force = false;
+  for (uint32_t t0 = millis(); millis() - t0 < 10000 && WiFi.status() != WL_CONNECTED;) {
+    M5.update();
+    if (M5.BtnB.isPressed()) force = true;
+    delay(20);
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[encore] 覚えている Wi-Fi につながらない。画面で選んでもらう");
+    openSettings(true);
+    while (view == View::Settings) {      // つながるまで、設定の画面だけを動かす
+      M5.update();
+      readSettingsInput();
+      settingsStep();
+      drawSettings();
+      canvas.pushSprite(0, 0);
+      delay(30);
+    }
+  }
+
+  WiFi.setSleep(false);                   // 画面が出ている間は Wi-Fi の省電力を切る（setScreen を見る）
+  String host = apName;
+  host.toLowerCase();
+  MDNS.begin(host.c_str());
+  Serial.printf("[encore] Wi-Fi %s・%s、Volumio の名前 %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(),
+                volumioName().c_str());
+  volumio::begin(volumioName(), savedIpOf());
+  lastInput = millis();
+  if (force) openSettings(false);
+}
+
+void loop() {
+  M5.update();
+  if (M5.Touch.getCount()) touchSeenAt = millis();
+  volumio::Now n = volumio::snapshot();
+  uint32_t t = millis();
+
+  readInput(n);
+  quick.seen = false;                      // のぞいた結果は、この M5.update() の分だけ使う
+  if (view == View::Settings) settingsStep();
+  // 操作の中で millis() で時刻を記録する（一覧を開いた時刻・最後に触った時刻）ので、ここで今の時刻を取り直す。
+  // 古い t のままだと「t - その時刻」が負になり、符号なしでとても大きな数になって、開いた一覧がすぐ閉じたり、
+  // 触った直後に画面が暗くなったりする
+  t = millis();
+
+  // 作業の側からの知らせ
+  volumio::Toast incoming;
+  if (volumio::takeToast(incoming)) {
+    toast = incoming;
+    toastUntil = t + incoming.ms;
+  }
+
+  // 新しいジャケット
+  if (volumio::copyArt(art, artVersion)) recolor();
+
+  // 最後に届いた IP を覚える（次に起動したとき、名前で見つからなくても使える）
+  static String savedIp = savedIpOf();
+  String ip = volumio::lastIp();
+  if (n.reachable && ip.length() && ip != savedIp) {
+    prefs.putString("ip", ip);
+    savedIp = ip;
+  }
+
+  // 電池（10秒ごと）
+  static uint32_t batAt = 0;
+  if (!batAt || t - batAt > 10000) {
+    batAt = t;
+    batteryLevel = M5.Power.getBatteryLevel();
+    onUsb = M5.Power.getVBUSVoltage() > 4000;
+    lowBattery = batteryLevel >= 0 && batteryLevel <= 15 && M5.Power.isCharging() != m5::Power_Class::is_charging;
+  }
+
+  // 本体の緑のランプ：Volumio につながっている間だけ点ける
+  static int lampOn = -1;
+  int wantLamp = n.reachable && screen != Screen::Off ? 1 : 0;
+  if (wantLamp != lampOn) {
+    M5.Power.setLed(wantLamp ? 128 : 0);
+    lampOn = wantLamp;
+  }
+
+  // 一覧は、時間がたっても勝手には戻さない（左の赤い点か帯の「戻る」で戻る）
+
+  // 触らないと暗くし、電池のときは消す（USB につないでいる間は消さない）
+  if (screen != Screen::Off) {
+    uint32_t idle = t - lastInput;
+    if (!onUsb && idle > OFF_MS) setScreen(Screen::Off);
+    else if (onUsb && !n.playing && idle > OFF_MS_USB_PAUSED) setScreen(Screen::Off);
+    else if (idle > (onUsb ? DIM_MS_USB : DIM_MS) && screen == Screen::On) setScreen(Screen::Dim);
+  }
+
+  // メモリの様子（15秒ごと。止まる原因を探すため）
+  static uint32_t memAt = 0;
+  if (t - memAt > 15000) {
+    memAt = t;
+    Serial.printf("[encore] 内蔵メモリ 空き %u（最小 %u）、PSRAM 空き %u\n", (unsigned)ESP.getFreeHeap(),
+                  (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram());
+  }
+
+  // 振動を止める
+  if (vibeUntil && t >= vibeUntil) {
+    M5.Power.setVibration(0);
+    vibeUntil = 0;
+  }
+
+  updateLeds(n);
+
+  // 画面（動きがある間は 25 こま／秒、止まっているときは 2 こま／秒）
+  static uint32_t frameAt = 0;
+  bool moving = t < toastUntil || volumio::busy() || !n.reachable || marqueeActive || pressed != H_NONE || t < flashUntil ||
+                view != View::Player;
+  bool scrolling = view == View::Queue && (qDragging || qVel != 0);
+  // 曲名が流れているだけのときは 20 こま／秒で十分（1 こまに 2 点ほど進む）。描く回数を減らして電池と動きの余裕を作る
+  bool onlyText = view == View::Player && marqueeActive && t >= toastUntil && !volumio::busy() && n.reachable &&
+                  pressed == H_NONE && t >= flashUntil;
+  uint32_t every = scrolling ? 30 : onlyText ? 50 : moving ? 40 : 500;   // 一覧をなぞっている間は、こまを少し増やす
+  if (screen != Screen::Off && t - frameAt >= every) {
+    frameAt = t;
+    if (view == View::Settings) drawSettings();
+    else if (n.reachable && view == View::Queue) drawQueue(n);
+    else if (n.reachable) drawPlayer(n);
+    else
+      drawFull(false, TR("Volumio を探しています", "Looking for Volumio"), TR("同じ Wi-Fi の Volumio が", "It starts as soon as Volumio"),
+               TR("見つかると、すぐ使えます", "is found on the same Wi-Fi"));
+    peekTouch();
+    // 焼き付き対策：同じ所に同じ絵が出続けないよう、画面全体を 1 点ずつ円を描くようにずらす。
+    // あいた 1 点の縁は、背景の色（上と下の端の色）で塗る
+    static const int8_t SHIFT[8][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}};
+    const int8_t* d = SHIFT[(t / SHIFT_MS) % 8];
+    // 送るのにも 30 ms ほどかかるので、上と下の半分に分けて、その間にも触れているかをのぞく
+    M5.Display.setClipRect(0, 0, W, H / 2);
+    canvas.pushSprite(d[0], d[1]);
+    peekTouch();
+    M5.Display.setClipRect(0, H / 2, W, H - H / 2);
+    canvas.pushSprite(d[0], d[1]);
+    M5.Display.clearClipRect();
+    peekTouch();
+    uint16_t top = n.reachable ? bg[0] : C_BG, bottom = n.reachable ? bg[H - 1] : C_BG;
+    if (d[0] > 0) M5.Display.fillRect(0, 0, d[0], H, top);
+    if (d[0] < 0) M5.Display.fillRect(W + d[0], 0, -d[0], H, top);
+    if (d[1] > 0) M5.Display.fillRect(0, 0, W, d[1], top);
+    if (d[1] < 0) M5.Display.fillRect(0, H + d[1], W, -d[1], bottom);
+  }
+  delay(5);
+}
