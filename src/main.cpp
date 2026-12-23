@@ -1637,6 +1637,16 @@ void settingsTap(int h) {
 }
 
 void readSettingsInput() {
+  // 真ん中の赤い点の長押し：設定を閉じて元の画面に戻る（開くときと同じ操作）。
+  // はじめての設定（Wi-Fi がまだ無い）とつないでいる間は、戻る先が無いので閉じない
+  if (M5.BtnB.wasHold()) {
+    if (!wake()) return;
+    if (!cfgFirst && cfgView != Cfg::Join) {
+      buzz(80);
+      closeSettings();
+    }
+    return;
+  }
   bool a = M5.BtnA.wasClicked(), b = M5.BtnB.wasClicked(), c = M5.BtnC.wasClicked(), cHold = M5.BtnC.wasHold();
   if (a || b || c || cHold) {
     if (!wake()) return;
