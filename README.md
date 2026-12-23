@@ -9,7 +9,7 @@ An unofficial touch remote for [Volumio](https://volumio.com/) that runs on the 
 - **Tap** the cover to play / pause, **double‑tap** to like
 - **Hold** the cover for Up next, **swipe** for Albums
 - **Hold** ◀◀ / ▶▶ to rewind / fast‑forward
-- **Hold** the middle button for Settings (Wi‑Fi, Volumio, language, LED)
+- **Hold** the middle button to open or close Settings (Wi‑Fi, Volumio, language, LED)
 
 ![Screens](docs/screens_en.png)
 
