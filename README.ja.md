@@ -1,10 +1,10 @@
-# Encore
+# M5Stack Core2 Volumio Remote
 
 [English](README.md) | 日本語
 
-M5Stack Core2 で使う、[Volumio](https://volumio.com/) の非公式のリモコン。ジャケット・次の曲・アルバム・いいねを手元で。
+M5Stack Core2（ESP32）で動く、[Volumio](https://volumio.com/) の非公式のタッチ式リモコン。
 
-![Encore の動き](docs/demo_ja.gif)
+![動き](docs/demo_ja.webp)
 
 - ジャケットを**たたく**と再生／一時停止、**2回たたく**といいね
 - ジャケットを**長押し**で次の曲、**なぞる**とアルバム
@@ -12,19 +12,24 @@ M5Stack Core2 で使う、[Volumio](https://volumio.com/) の非公式のリモ�
 
 ![画面](docs/screens_ja.png)
 
-## はじめかた
+## 要るもの
 
-M5Stack Core2 と、同じ Wi-Fi の Volumio があれば使える。M5GO Bottom2 を重ねると LED で様子も分かる（無くても使える）。
+- **M5Stack Core2。** ほかの M5Stack では動かない（Core2 のタッチ画面と 8MB の PSRAM を使うため）。Core2 for AWS は中身が同じだが、試していない。
+- **Core2 と同じ Wi-Fi につながっている Volumio。** Core2 がつなげるのは 2.4GHz の Wi-Fi だけ。
+- **[PlatformIO](https://platformio.org/) を入れた PC**（書き込みに使う）。
+- あれば **M5GO Bottom2**（LED で様子が分かる）。無いときは、設定で LED を「使わない」にする。
+
+## 入れかた
 
 ```sh
 pio run -t upload
 ```
 
-画面で Wi-Fi を選べば、Volumio は自動で見つかる。
+Core2 の画面で Wi-Fi を選べば、Volumio は自動で見つかる。
 
 ## 注意
 
 - Volumio・M5Stack とは関係のない、個人のプロジェクト。
-- Wi-Fi のパスワードは本体（ESP32 の NVS。暗号化はされない）にだけ残る。
-- 上の画像は、試しのデータで描いたもの。
+- Wi-Fi のパスワードは Core2 の中（ESP32 の NVS。暗号化はされない）にだけ残る。
+- 動きの絵は、このプログラムを PC で動かし、試しの曲で撮ったもの。
 - MIT ライセンス。使っているライブラリのライセンスは [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。Claude を使って作った。

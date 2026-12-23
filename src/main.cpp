@@ -1428,7 +1428,7 @@ void drawSettings() {
       break;
     case Cfg::VolScan:
       cfgTitle("Volumio");
-      cfgCenter(TR("同じ Wi-Fi の Volumio を", "Looking for Volumio"), TR("探しています", "on the same Wi-Fi"), true);
+      cfgCenter(TR("Volumio を探しています", "Looking for Volumio"), TR("Core2 と同じ Wi-Fi につながっているもの", "on the same Wi-Fi as this Core2"), true);
       cfgStrip(1, 0, 0);
       break;
     case Cfg::Vol: {
@@ -2025,8 +2025,8 @@ void loop() {
     else if (n.reachable && view == View::Queue) drawQueue(n);
     else if (n.reachable) drawPlayer(n);
     else
-      drawFull(false, TR("Volumio を探しています", "Looking for Volumio"), TR("同じ Wi-Fi の Volumio が", "It starts as soon as Volumio"),
-               TR("見つかると、すぐ使えます", "is found on the same Wi-Fi"));
+      drawFull(false, TR("Volumio を探しています", "Looking for Volumio"), TR("Core2 と同じ Wi-Fi につながった", "It needs to be on the same"),
+               TR("Volumio を見つけしだい使えます", "Wi-Fi as this Core2"));
     peekTouch();
     // 焼き付き対策：同じ所に同じ絵が出続けないよう、画面全体を 1 点ずつ円を描くようにずらす。
     // あいた 1 点の縁は、背景の色（上と下の端の色）で塗る

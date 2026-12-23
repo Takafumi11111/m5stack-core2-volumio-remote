@@ -1,6 +1,6 @@
 # Third-party notices
 
-Encore's own code is MIT licensed (see `LICENSE`). It builds on the following projects.
+This project's own code is MIT licensed (see `LICENSE`). It builds on the following projects.
 
 ## Included in this repository
 

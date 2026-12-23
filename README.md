@@ -1,10 +1,10 @@
-# Encore
+# M5Stack Core2 Volumio Remote
 
 English | [日本語](README.ja.md)
 
-An unofficial [Volumio](https://volumio.com/) remote for the M5Stack Core2. Cover art, up next, albums and favorites, right on the device.
+An unofficial touch remote for [Volumio](https://volumio.com/) that runs on the M5Stack Core2 (ESP32).
 
-![Encore demo](docs/demo_en.gif)
+![Demo](docs/demo_en.webp)
 
 - **Tap** the cover to play / pause, **double‑tap** to like
 - **Hold** the cover for Up next, **swipe** for Albums
@@ -12,19 +12,24 @@ An unofficial [Volumio](https://volumio.com/) remote for the M5Stack Core2. Cove
 
 ![Screens](docs/screens_en.png)
 
-## Get started
+## What you need
 
-You need an M5Stack Core2 and Volumio on the same Wi‑Fi. An M5GO Bottom2 adds status LEDs but is optional.
+- **M5Stack Core2.** Other M5Stack models aren't supported (it needs the Core2's touch screen and 8 MB PSRAM). Core2 for AWS has the same hardware but is untested.
+- **Volumio on the same Wi‑Fi as the Core2.** The Core2 can only join 2.4 GHz Wi‑Fi.
+- **A PC with [PlatformIO](https://platformio.org/)** to install it.
+- Optional: **M5GO Bottom2** for status LEDs. Without it, turn LED off in Settings.
+
+## Install
 
 ```sh
 pio run -t upload
 ```
 
-Pick your Wi‑Fi on the screen. Volumio is found automatically.
+Then choose your Wi‑Fi on the Core2's screen. Volumio is found automatically.
 
 ## Notes
 
 - Not affiliated with Volumio or M5Stack.
-- The Wi‑Fi password is stored only on the device (ESP32 NVS, which is not encrypted).
-- The images above are rendered with sample data.
+- The Wi‑Fi password is stored only on the Core2 (ESP32 NVS, not encrypted).
+- The demo shows this firmware running on a PC with sample songs.
 - MIT License. Third‑party licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Built with the help of Claude.
