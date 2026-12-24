@@ -312,18 +312,15 @@ String clockText(uint32_t s) {
 }
 
 // ---------- 字 ----------
-// 本体の日本語の字（lgfxJapanGothicP。IPA フォントを変換したもの）は第1水準の漢字までで、「琲」などの第2水準の漢字が無い
-// （無い字は四角になる）。無い字だけ、第2水準まである efont の同じくらいの大きさの字で描く
-const lgfx::IFont* altFont(const lgfx::IFont* f, int& dy) {
-  dy = 0;
-  if (f == &fonts::lgfxJapanGothicP_12) return &fonts::efontJA_12;
-  if (f == &fonts::lgfxJapanGothicP_16) return &fonts::efontJA_16;
-  if (f == &fonts::lgfxJapanGothicP_20) {
-    dy = 2;                                // 20 の字の行に 16 の字を置くので、上下の真ん中にそろえる
-    return &fonts::efontJA_16;
-  }
-  return nullptr;
-}
+// 本体の日本語の字（lgfxJapanGothicP。IPA フォントを変換したもの）は第1水準の漢字までで、「琲」などの第2水準の漢字や、
+// 中国語・韓国語の字が無い（無い字は四角になる）。無い字は efont の同じくらいの大きさの字で描く。
+// 日本語・中国語（簡体字）・中国語（繁体字）・韓国語の順に探す
+constexpr int FACES = 5;
+struct Faces {
+  const lgfx::IFont* f[FACES];             // 先のものから探す。f[0] はふつう本体の字
+  int dy[FACES];
+  int n;
+};
 
 // 字があるかは、毎こま何百回も調べるので、最近調べた結果を覚えておく
 bool hasGlyph(const lgfx::IFont* f, uint32_t cp) {
@@ -342,58 +339,99 @@ bool hasGlyph(const lgfx::IFont* f, uint32_t cp) {
   return e.has;
 }
 
-// 文字を「本体の字で描ける所」と「efont で描く所」に分けて、順に渡す（each(切れ端, efont か)）
-template <typename F>
-void eachRun(const String& s, const lgfx::IFont* main, const lgfx::IFont* alt, F each) {
-  String run;
-  bool runAlt = false;
-  const char* p = s.c_str();
-  while (*p) {
-    uint8_t c = *p;
-    int n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-    uint32_t cp = n == 1 ? c : n == 2 ? c & 0x1F : n == 3 ? c & 0x0F : c & 0x07;
-    int k = 1;
-    for (; k < n && (p[k] & 0xC0) == 0x80; k++) cp = (cp << 6) | (p[k] & 0x3F);
-    bool useAlt = alt && cp >= 0x80 && !hasGlyph(main, cp) && hasGlyph(alt, cp);
-    if (useAlt != runAlt && run.length()) {
-      each(run, runAlt);
-      run = "";
-    }
-    runAlt = useAlt;
-    for (int j = 0; j < k; j++) run += p[j];
-    p += k;
-  }
-  if (run.length()) each(run, runAlt);
+// UTF-8 の1字を読んで、p を次の字へ進める
+uint32_t nextChar(const char*& p) {
+  uint8_t c = *p;
+  int n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+  uint32_t cp = n == 1 ? c : n == 2 ? c & 0x1F : n == 3 ? c & 0x0F : c & 0x07;
+  int k = 1;
+  for (; k < n && (p[k] & 0xC0) == 0x80; k++) cp = (cp << 6) | (p[k] & 0x3F);
+  p += k;
+  return cp;
 }
 
-// 今の字（setFont で決めたもの）での幅。無い字は efont の幅で数える
+bool isHan(uint32_t cp) {
+  return cp >= 0x3400 && cp <= 0x9FFF;
+}
+
+// s を描くときに、字を探す順。かなが無く、日本語の字に無い漢字がある文字（「我的锅」など）は中国語とみて、
+// 1字だけ形が変わらないよう、漢字を全部持っている中国語の字を先頭にする
+Faces facesFor(const lgfx::IFont* main, const String& s) {
+  Faces r = {{main}, {0}, 1};
+  bool small = main == &fonts::lgfxJapanGothicP_12, big = main == &fonts::lgfxJapanGothicP_20;
+  if (!small && !big && main != &fonts::lgfxJapanGothicP_16) return r;
+  const lgfx::IFont* more[FACES - 1] = {
+      small ? &fonts::efontJA_12 : &fonts::efontJA_16, small ? &fonts::efontCN_12 : &fonts::efontCN_16,
+      small ? &fonts::efontTW_12 : &fonts::efontTW_16, small ? &fonts::efontKR_12 : &fonts::efontKR_16};
+  for (const lgfx::IFont* f : more) {
+    r.f[r.n] = f;
+    r.dy[r.n++] = big ? 2 : 0;             // 20 の字の行に 16 の字を置くので、上下の真ん中にそろえる
+  }
+  bool foreign = false, all[FACES] = {true, true, true, true, true};
+  for (const char* p = s.c_str(); *p;) {
+    uint32_t cp = nextChar(p);
+    if (cp >= 0x3041 && cp <= 0x30FA) return r;   // かながあれば日本語
+    if (!isHan(cp)) continue;
+    if (!hasGlyph(r.f[0], cp) && !hasGlyph(r.f[1], cp)) foreign = true;
+    for (int i = 2; i <= 3; i++) all[i] = all[i] && hasGlyph(r.f[i], cp);
+  }
+  int zh = !foreign ? 0 : all[2] ? 2 : all[3] ? 3 : 0;
+  if (zh) {
+    std::swap(r.f[0], r.f[zh]);
+    std::swap(r.dy[0], r.dy[zh]);
+  }
+  return r;
+}
+
+// 文字を、同じ字の種類で描ける所ごとに分けて、順に渡す（each(切れ端, 字, 上下のずれ)）。
+// 英数字は本体の字。どの字にも無いものも本体の字に任せる
+template <typename F>
+void eachRun(const String& s, const lgfx::IFont* main, F each) {
+  Faces fs = facesFor(main, s);
+  String run;
+  const lgfx::IFont* cur = main;
+  int curDy = 0;
+  for (const char* p = s.c_str(); *p;) {
+    const char* from = p;
+    uint32_t cp = nextChar(p);
+    const lgfx::IFont* f = main;
+    int dy = 0;
+    for (int i = 0; cp >= 0x80 && i < fs.n; i++) {
+      if (!hasGlyph(fs.f[i], cp)) continue;
+      f = fs.f[i];
+      dy = fs.dy[i];
+      break;
+    }
+    if (f != cur && run.length()) {
+      each(run, cur, curDy);
+      run = "";
+    }
+    cur = f;
+    curDy = dy;
+    for (; from < p; from++) run += *from;
+  }
+  if (run.length()) each(run, cur, curDy);
+}
+
+// 今の字（setFont で決めたもの）での幅。無い字は、代わりに描く字の幅で数える
 int textW(const String& s) {
   const lgfx::IFont* main = canvas.getFont();
-  int dy;
-  const lgfx::IFont* alt = altFont(main, dy);
-  if (!alt) return canvas.textWidth(s);
   int w = 0;
-  eachRun(s, main, alt, [&](const String& r, bool a) {
-    canvas.setFont(a ? alt : main);
+  eachRun(s, main, [&](const String& r, const lgfx::IFont* f, int) {
+    canvas.setFont(f);
     w += canvas.textWidth(r);
   });
   canvas.setFont(main);
   return w;
 }
 
-// 左上を (x, y) にして描く。無い字は efont で描く
+// 左上を (x, y) にして描く。無い字は、ある字の種類で描く
 void drawText(const String& s, int x, int y) {
   const lgfx::IFont* main = canvas.getFont();
-  int dy;
-  const lgfx::IFont* alt = altFont(main, dy);
   canvas.setTextDatum(top_left);
-  if (!alt) {
-    canvas.drawString(s, x, y);
-    return;
-  }
-  eachRun(s, main, alt, [&](const String& r, bool a) {
-    canvas.setFont(a ? alt : main);
-    canvas.drawString(r, x, y + (a ? dy : 0));
+  eachRun(s, main, [&](const String& r, const lgfx::IFont* f, int dy) {
+    canvas.setFont(f);
+    canvas.drawString(r, x, y + dy);
     x += canvas.textWidth(r);
   });
   canvas.setFont(main);
