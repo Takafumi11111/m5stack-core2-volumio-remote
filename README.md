@@ -7,7 +7,7 @@ An unofficial touch remote for [Volumio](https://volumio.com/) that runs on the 
 ![Demo](docs/demo_en.webp)
 
 - **Tap** the cover to play / pause, **double‑tap** to like
-- **Swipe** left / right to skip, **swipe down** (or tap the title) for Up next — swipe left there for Albums, and swipe up from the bottom to close
+- **Swipe** left / right to skip, **swipe down** (or tap the title) for Up next; swipe left there for Albums, ← to close
 - **Hold** ◀◀ / ▶▶ to rewind / fast‑forward
 - **Hold** the middle button to open or close Settings (Wi‑Fi, Volumio, language, LED)
 

@@ -4,7 +4,7 @@
 //   画面のボタン：おまかせ再生（25 曲。直後の6秒だけ「元に戻す」に変わる）・いいね（Volumio のお気に入り）
 //   ジャケットを1回たたく＝再生／一時停止、2回たたく＝いいね。曲名の所をたたく＝次に流れる曲
 //   左になぞる＝次の曲、右になぞる＝前の曲、下になぞる＝次に流れる曲とアルバムの一覧が上から降りてくる
-//   （一覧の中では、左右になぞって「次の曲」「アルバム」を切り替え、下の細い帯から上になぞって閉じる）
+//   （一覧の中では、左右になぞって「次の曲」「アルバム」を切り替え、左の赤い点か、その上の「戻る」の絵で閉じる）
 //   画面の下の細い帯の絵をさわっても、赤い点と同じく動く
 //   再生位置のバーを左右になぞる＝曲の途中へ（指を離した所から流す）
 //   ジャケットや文字の所を長押し＝これも一覧（たたいた曲から流す。左の赤い点で戻る）
@@ -137,13 +137,18 @@ bool quickOnly(const m5::Touch_Class::touch_detail_t& t) {
          !M5.BtnB.isPressed() && !M5.BtnC.isPressed();
 }
 constexpr uint32_t DOUBLE_MS = 300;   // 離してからこの間に次を押したら2回たたき
+// 赤い点を押したか。赤い点から画面へ指を滑らせると、点から離れた所で「押した」になってしまうので、それは数えない
+bool dotClicked(const m5::Button_Class& b) {
+  const auto& t = M5.Touch.getDetail();
+  return b.wasClicked() && !t.isPressed() && t.base_y - t.y < 20;
+}
 uint32_t pressAt = 0;    // 押し始めた時刻（長押しを見分ける）
 constexpr uint32_t LONG_MS = 550;     // これより長く押し続けたら長押し
 
 // なぞる操作。CM4Stack の画面（Glimpse）と同じ決まり：10 点動いた所で縦か横かを決め、離すまで変えない。
 // 辺の 1/3 を超えるか、素早く（0.35 点／ミリ秒 以上で）離したら動かし、足りなければ元に戻す。
 // Core2 も CM4Stack も 2.0 インチの 240×320 なので、同じ点の数が同じ長さになる
-constexpr int DRAG_PX = 10, SHEET_GO = H / 3, TAB_GO = W / 3, COVER_GO = ART / 3;
+constexpr int DRAG_PX = 10, COVER_GO = ART / 3;
 constexpr float FLICK_V = 0.35f;
 bool gestureOk = false;               // 今の1回の触れ方を、なぞる操作に使ってよいか（画面を戻すだけの1回目や、バーの上では使わない）
 
@@ -188,7 +193,6 @@ constexpr int COVER_GAP = 12;         // となりのジャケットとの間
 struct Slide {
   enum Kind { None, Sheet, Tabs } kind = None;
   bool drag = false;                  // 指についている（false なら離したあとの動き）
-  bool opening = true;                // Sheet：開くほうへなぞっている
   float pos = 0, to = 0;              // Sheet は一覧の下の端の高さ、Tabs は動いた幅
   int shown = 0;                      // 画面に出ている pos
   int dir = 1;                        // Tabs：1 アルバムへ（左へ動く）・-1 次の曲へ
@@ -1096,24 +1100,20 @@ void slideOpen(const volumio::Now& n, bool drag) {
   drawQueue(n);
   slide.over = &canvas;
   slide.under = &spare;
-  slide.opening = true;
   startSlide(Slide::Sheet, 0, H, drag);
 }
 
 // 一覧を上へ戻す
-void slideClose(const volumio::Now& n, bool drag) {
+void slideClose(const volumio::Now& n) {
   queuePressed = -1;
   if (!keepFrame()) {
     closeQueue();
     return;
   }
-  const auto& t = M5.Touch.getDetail();
-  slide.speed.start(H + (drag ? t.y - originY : 0), t.y - originY, drag ? pressAt : 0);
   drawPlayer(n);
   slide.over = &spare;
   slide.under = &canvas;
-  slide.opening = false;
-  startSlide(Slide::Sheet, H, 0, drag);
+  startSlide(Slide::Sheet, H, 0, false);
 }
 
 void slideTab(QTab t, const volumio::Now& n, bool drag) {
@@ -1149,20 +1149,18 @@ void readSlideInput() {
   const auto& t = M5.Touch.getDetail();
   float d = slide.kind == Slide::Tabs ? -slide.dir * (t.x - originX) : t.y - originY;
   if (t.isPressed()) {
-    float from = slide.kind == Slide::Sheet && !slide.opening ? H : 0;
-    slide.pos = constrain(from + d, 0.0f, float(slide.kind == Slide::Tabs ? W : H));
+    slide.pos = constrain(d, 0.0f, float(slide.kind == Slide::Tabs ? W : H));
     slide.speed.feed(slide.pos);
     return;
   }
   slide.drag = false;
   slide.at = millis();
   float v = slide.speed.v;
-  if (slide.kind == Slide::Tabs) slide.to = goes(slide.pos, v, TAB_GO) ? W : 0;
-  else if (slide.opening) slide.to = goes(slide.pos, v, SHEET_GO) ? H : 0;
-  else slide.to = goes(H - slide.pos, -v, SHEET_GO) ? 0 : H;
-  if (slide.kind == Slide::Tabs ? slide.to == W : slide.to == (slide.opening ? H : 0)) {
+  int full = slide.kind == Slide::Tabs ? W : H;
+  slide.to = goes(slide.pos, v, full / 3) ? full : 0;
+  if (slide.to) {
     buzz(30);
-    if (slide.kind == Slide::Sheet && slide.opening) knowHint();
+    if (slide.kind == Slide::Sheet) knowHint();
   }
 }
 
@@ -1359,26 +1357,25 @@ void queueTap(int h, const volumio::Now& n) {
     return;
   }
   buzz(40);
-  if (h == Q_STRIP) slideClose(n, false);
+  if (h == Q_STRIP) slideClose(n);
   if (h == Q_STRIP + 1) volumio::togglePlay();
   if (h == Q_STRIP + 2) volumio::next();
   if (h < Q_STRIP && qTab == QTab::Next && qShowing && h < qCount) {
     volumio::playAt(qItems[h].index);   // たたいた曲から流して、元の画面に戻る
-    slideClose(n, false);
+    slideClose(n);
   }
   if (h < Q_STRIP && qTab == QTab::Albums && h < aCount) {
     sweepUntil = millis() + 900;
     volumio::playAlbum(h);              // たたいたアルバムを1曲目から流して、元の画面に戻る
     showToast(TR("アルバムを流す用意をしています", "Getting the album ready"), "", 4000);
-    slideClose(n, false);
+    slideClose(n);
   }
 }
 
 // 描いている間に素早くなぞった：同じ向きへ、勢いで動かす。y はなぞり始めた高さ
 void queueSweep(int y, int dx, int dy, const volumio::Now& n) {
-  if (y >= Q_BOTTOM) {
-    if (dy < -abs(dx)) slideClose(n, false);
-  } else if (abs(dx) > abs(dy)) {
+  if (y >= Q_BOTTOM) return;               // 下の細い帯からは、なぞる操作にしない（すぐ下の赤い点と紛らわしいため）
+  if (abs(dx) > abs(dy)) {
     slideTab(dx < 0 ? QTab::Albums : QTab::Next, n, false);
   } else if (y >= Q_Y) {
     aWantCenter = false;
@@ -1396,13 +1393,13 @@ float stretch(float over) {
 
 // 一覧：上下になぞると送る（8 点より動いたら、なぞったとみなし、行は選ばない）。たたいた行から流す
 void readQueueInput(const volumio::Now& n) {
-  bool a = M5.BtnA.wasClicked(), b = M5.BtnB.wasClicked(), c = M5.BtnC.wasClicked();
+  bool a = dotClicked(M5.BtnA), b = dotClicked(M5.BtnB), c = dotClicked(M5.BtnC);
   const auto& t = M5.Touch.getDetail();
   if (a || b || c || t.isPressed()) queueTouchedAt = millis();
   if (a || b || c) {
     if (!wake()) return;
     buzz(40);
-    if (a) slideClose(n, false);
+    if (a) slideClose(n);
     if (b) volumio::togglePlay();
     if (c) volumio::next();
     return;
@@ -1462,12 +1459,6 @@ void readQueueInput(const volumio::Now& n) {
         slideTab(to, n, true);
         return;
       }
-    }
-    // 下の細い帯から上へなぞると、一覧が指についてきて閉じる
-    if (originY >= Q_BOTTOM && dy <= -DRAG_PX && abs(dy) > abs(dx)) {
-      gestureOk = false;
-      slideClose(n, true);
-      return;
     }
   }
   // 描いている間に素早くなぞって離した：同じ向きへ、勢いで動かす
@@ -2047,7 +2038,7 @@ void readSettingsInput() {
     }
     return;
   }
-  bool a = M5.BtnA.wasClicked(), b = M5.BtnB.wasClicked(), c = M5.BtnC.wasClicked(), cHold = M5.BtnC.wasHold();
+  bool a = dotClicked(M5.BtnA), b = dotClicked(M5.BtnB), c = dotClicked(M5.BtnC), cHold = M5.BtnC.wasHold();
   if (a || b || c || cHold) {
     if (!wake()) return;
     buzz(30);
@@ -2231,7 +2222,7 @@ void readInput(const volumio::Now& n) {
   if (stepScrub(n)) return;
 
   // 画面の下の3つ：前の曲・再生／一時停止・次の曲
-  bool a = M5.BtnA.wasClicked(), b = M5.BtnB.wasClicked(), c = M5.BtnC.wasClicked();
+  bool a = dotClicked(M5.BtnA), b = dotClicked(M5.BtnB), c = dotClicked(M5.BtnC);
   if (a || b || c) {
     if (!wake()) return;
     if (!n.reachable) {
@@ -2255,6 +2246,7 @@ void readInput(const volumio::Now& n) {
     int qx = quick.x, qy = quick.y;
     quick.seen = false;
     if (!wake()) return;
+    if (qy >= H && qy - quick.ly >= 20) return;   // 赤い点から画面へ滑らせた
     if (qy >= H) {                         // 画面の下の3つ（前の曲・再生／一時停止・次の曲）
       if (!n.reachable) {
         buzz(140);
