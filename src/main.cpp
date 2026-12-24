@@ -2,10 +2,12 @@
 //
 //   画面の下の3つの赤い点（触って押すボタン）＝前の曲・再生／一時停止・次の曲
 //   画面のボタン：おまかせ再生（25 曲。直後の6秒だけ「元に戻す」に変わる）・いいね（Volumio のお気に入り）
-//   ジャケットや文字の所を1回たたく＝再生／一時停止、2回たたく＝いいね
+//   ジャケットを1回たたく＝再生／一時停止、2回たたく＝いいね。曲名の所をたたく＝次に流れる曲
+//   左になぞる＝次の曲、右になぞる＝前の曲、下になぞる＝次に流れる曲とアルバムの一覧が上から降りてくる
+//   （一覧の中では、左右になぞって「次の曲」「アルバム」を切り替え、下の細い帯から上になぞって閉じる）
 //   画面の下の細い帯の絵をさわっても、赤い点と同じく動く
 //   再生位置のバーを左右になぞる＝曲の途中へ（指を離した所から流す）
-//   ジャケットや文字の所を長押し＝次に流れる曲の一覧（たたいた曲から流す。左の赤い点で戻る）
+//   ジャケットや文字の所を長押し＝これも一覧（たたいた曲から流す。左の赤い点で戻る）
 //   ハートのボタンを長押し＝いいねした曲からおまかせ（押している間、ボタンのまわりに輪が満ちていく）
 //   横の電源ボタンを短く押す＝画面を消す・つける（6秒押し続けると電源が切れるのは本体の決まり）
 //   左の赤い点を押したまま電源を入れる＝Wi-Fi と Volumio の名前を設定し直す
@@ -60,6 +62,7 @@ constexpr uint32_t SHIFT_MS = 120000;                              // 2分ごと
 
 M5Canvas canvas(&M5.Display);   // 画面全体を1枚の絵に描いてから写す（ちらつかないように）
 M5Canvas art(&M5.Display);
+M5Canvas spare(&M5.Display);    // 画面全体をもう1枚。一覧が降りてくる・切り替わる間、動かす前の画面を置いておく
 uint32_t artVersion = 0;
 uint16_t bg[H];                 // 背景のグラデーション（行ごとの色）
 
@@ -91,7 +94,7 @@ uint32_t vibeUntil = 0;
 // LED と電池
 uint32_t sweepUntil = 0;
 // 画面のどこをさわったか
-enum Hit { H_NONE, H_SHUFFLE, H_LIKE, H_TAP, H_SEEK, H_PREV, H_TOGGLE, H_NEXT };
+enum Hit { H_NONE, H_SHUFFLE, H_LIKE, H_TAP, H_TEXT, H_SEEK, H_PREV, H_TOGGLE, H_NEXT };
 int seekPreview = -1;    // 再生位置をなぞっている間の秒（-1 はなぞっていない）
 // 前の曲・次の曲の長押しで、再生位置を戻す・進める（押している間は seekPreview を動かし、離したらそこへ飛ぶ）
 int scrubDir = 0;        // -1 戻す・1 進める・0 していない
@@ -105,22 +108,102 @@ uint32_t tapAt = 0;      // 1回たたいて離した時刻（2回目を待っ�
 // 次の M5.update() で押されたことになっていなければ、そこを短くたたいたとみなす
 struct QuickTouch {
   bool seen = false;
-  int x = 0, y = 0;
+  int x = 0, y = 0;      // 触れた所
+  int lx = 0, ly = 0;    // 最後に触れていた所（描いている間に素早くなぞったのを、たたいたと間違えない）
 };
 QuickTouch quick;
+// 今の1回の触れ方が始まった所。描いている間に触れ始めたときは、M5Unified より先にのぞいた所を使う
+// （M5Unified の base は、描き終わったときの指の所なので、素早くなぞると 20 点ほどずれる）
+int originX = 0, originY = 0;
 uint32_t touchSeenAt = 0;   // M5Unified が最後に触れていると見た時刻（離した直後の名残を、新しいタップと間違えない）
 void peekTouch() {
-  if (quick.seen) return;
   lgfx::touch_point_t tp;
-  if (M5.Display.getTouch(&tp, 1)) {
+  if (!M5.Display.getTouch(&tp, 1)) return;
+  if (!quick.seen) {
     quick.seen = true;
     quick.x = tp.x;
     quick.y = tp.y;
   }
+  quick.lx = tp.x;
+  quick.ly = tp.y;
+}
+// 押したのは見えたのに、動いた所を見る前に離されたか（描いている間に素早くなぞった）。たたいたと間違えないため
+bool sweptUnseen(int far) {
+  return quick.seen && max(abs(quick.lx - originX), abs(quick.ly - originY)) >= far;
+}
+// 描いている間に触れて、もう離している（M5Unified は触れたことを知らない）
+bool quickOnly(const m5::Touch_Class::touch_detail_t& t) {
+  return quick.seen && millis() - touchSeenAt > 150 && !t.isPressed() && !t.wasReleased() && !M5.BtnA.isPressed() &&
+         !M5.BtnB.isPressed() && !M5.BtnC.isPressed();
 }
 constexpr uint32_t DOUBLE_MS = 300;   // 離してからこの間に次を押したら2回たたき
 uint32_t pressAt = 0;    // 押し始めた時刻（長押しを見分ける）
 constexpr uint32_t LONG_MS = 550;     // これより長く押し続けたら長押し
+
+// なぞる操作。CM4Stack の画面（Glimpse）と同じ決まり：10 点動いた所で縦か横かを決め、離すまで変えない。
+// 辺の 1/3 を超えるか、素早く（0.35 点／ミリ秒 以上で）離したら動かし、足りなければ元に戻す。
+// Core2 も CM4Stack も 2.0 インチの 240×320 なので、同じ点の数が同じ長さになる
+constexpr int DRAG_PX = 10, SHEET_GO = H / 3, TAB_GO = W / 3, COVER_GO = ART / 3;
+constexpr float FLICK_V = 0.35f;
+bool gestureOk = false;               // 今の1回の触れ方を、なぞる操作に使ってよいか（画面を戻すだけの1回目や、バーの上では使わない）
+
+// 指の速さ（点／ミリ秒）。止めてから離すと 0 に近づく
+struct Speed {
+  float v = 0, last = 0;
+  uint32_t at = 0;
+  // 触れてからここまでの平均で始める。次の画面を描いている間（80 ms ほど）に離しても、素早くなぞったと分かる
+  void start(float pos, float moved = 0, uint32_t since = 0) {
+    at = millis();
+    v = since ? moved / max<uint32_t>(at - since, 10) : 0;
+    last = pos;
+  }
+  void feed(float pos) {
+    uint32_t now = millis();
+    if (now - at < 15) return;
+    v = 0.7f * (pos - last) / (now - at) + 0.3f * v;
+    last = pos;
+    at = now;
+  }
+};
+// 離したとき、動かすか（moved は動かす向きの距離、v はその向きの速さ）
+bool goes(float moved, float v, int far) { return v >= FLICK_V || (moved >= far && v > -FLICK_V); }
+
+// 左右になぞる曲送り：ジャケットが指についてきて、離すと外へ抜け、曲が替わったら反対側から入ってくる
+struct Cover {
+  enum Phase { Still, Drag, Out, Wait, In, Back } phase = Still;
+  float x = 0;                        // ジャケットのずれ（点）
+  int dir = 1;                        // 1 次の曲（左へ）・-1 前の曲（右へ）
+  uint32_t at = 0;
+  String uri, title;                  // 送る前の曲（替わったかを見る）
+  int position = 0;
+  uint32_t art = 0;
+  String nextArt;                     // 次の曲のジャケット（分かるときだけ。なぞる間、となりに見せる）
+  bool peek = false;                  // となりのジャケットを見せている
+  Speed speed;
+} cover;
+constexpr int COVER_GAP = 12;         // となりのジャケットとの間
+
+// 一覧が上から降りてくる・上へ戻る（Sheet）、「次の曲」と「アルバム」が左右に入れ替わる（Tabs）。
+// 毎こま描き直すと遅いので、動かす前と後の画面を1枚ずつ描いておき、ずらして送るだけにする
+struct Slide {
+  enum Kind { None, Sheet, Tabs } kind = None;
+  bool drag = false;                  // 指についている（false なら離したあとの動き）
+  bool opening = true;                // Sheet：開くほうへなぞっている
+  float pos = 0, to = 0;              // Sheet は一覧の下の端の高さ、Tabs は動いた幅
+  int shown = 0;                      // 画面に出ている pos
+  int dir = 1;                        // Tabs：1 アルバムへ（左へ動く）・-1 次の曲へ
+  uint32_t at = 0;
+  M5Canvas *over = nullptr, *under = nullptr;
+  Speed speed;
+} slide;
+float slideScroll = 0;                // Tabs：やめたときに戻す、元の一覧の送った量
+
+// 見えない操作の知らせ（「↓ 次の曲・アルバム」）。使うまでの最初の 4 回だけ、画面がついたときに 4.5 秒出す
+constexpr uint8_t HINT_TIMES = 4, HINT_KNOWN = 9;
+uint8_t hintCount = 0;                // 本体の記憶の hint
+uint32_t hintUntil = 0;
+bool hintDue = true;                  // 次に再生の画面が出たら知らせる
+
 // 次に流れる曲の一覧
 enum class View { Player, Queue, Settings };
 View view = View::Player;
@@ -138,7 +221,8 @@ bool qShowing = false;                // 今の曲に合った一覧を出して
 float qScroll = 0;                    // なぞって送った量（点）
 float qScrollStart = 0;
 bool qDragging = false;
-bool qSwiped = false;                 // この1回の押しで、左右になぞって切り替えた
+bool qPulled = false;                 // 端を越えて引っぱった（離すと戻る）
+uint32_t qPullAt = 0;
 float qVel = 0;                       // なぞって離したあとの勢い（点／ミリ秒）。少しずつ弱まりながら送り続ける
 uint32_t qVelAt = 0;
 float qLastScroll = 0;                // 勢いを測るための、少し前の送った量と時刻
@@ -168,7 +252,10 @@ void setScreen(Screen s) {
   volumio::setSlow(s == Screen::Off);
   // 画面が出ている間は Wi-Fi の省電力を切る（ジャケットの読み込みが数倍速くなる）。消えたら省電力に戻す
   WiFi.setSleep(s == Screen::Off);
-  if (s == Screen::On) volumio::pollSoon();
+  if (s == Screen::On) {
+    volumio::pollSoon();
+    hintDue = true;
+  }
 }
 
 // 操作があったとき。消えている・暗いときは、最初の1回は画面を戻すだけにする
@@ -482,6 +569,61 @@ void drawFull(bool wifiIcon, const String& title, const String& l1, const String
   canvas.drawString(l2, W / 2, top + 32 + 16 + 24 + 8 + 22 + 3);
 }
 
+// ジャケットの枠（角の丸み 6。角の外は背景の色で塗る）。なぞっている間は中のジャケットがずれて、空いた所に曲送りの絵が見える
+void drawCover() {
+  if (cover.phase != Cover::Still) {
+    canvas.setClipRect(ART_X, ART_Y, ART, ART);
+    for (int y = ART_Y; y < ART_Y + ART; y++) canvas.drawFastHLine(ART_X, y, ART, lighten(bg[y], 0.08f));
+    // 次の曲が分かるときは、となりにそのジャケット。分からないときは曲送りの絵（離せば送る所まで来たら明るくなる）
+    int side = cover.phase == Cover::Wait ? 0 : (int)cover.x + ART + COVER_GAP;
+    cover.peek = cover.dir > 0 && cover.phase != Cover::In && cover.nextArt.length() &&
+                 volumio::drawThumb(cover.nextArt, canvas, ART_X + side, ART_Y, ART);
+    if (!cover.peek) {
+      uint16_t c = fabsf(cover.x) >= COVER_GO ? C_WHITE : C_ALBUM;
+      if (cover.dir > 0) iconNext(ART_X + ART - 24, ART_Y + ART / 2, c);
+      else iconPrev(ART_X + 24, ART_Y + ART / 2, c);
+    }
+    if (cover.phase != Cover::Wait) art.pushSprite(&canvas, ART_X + (int)cover.x, ART_Y);
+    canvas.clearClipRect();
+  } else {
+    art.pushSprite(&canvas, ART_X, ART_Y);
+  }
+  for (int dy = 0; dy < 6; dy++)
+    for (int dx = 0; dx < 6; dx++) {
+      int ox = 6 - dx, oy = 6 - dy;
+      if (ox * ox + oy * oy <= 36) continue;
+      canvas.drawPixel(ART_X + dx, ART_Y + dy, bg[ART_Y + dy]);
+      canvas.drawPixel(ART_X + ART - 1 - dx, ART_Y + dy, bg[ART_Y + dy]);
+      canvas.drawPixel(ART_X + dx, ART_Y + ART - 1 - dy, bg[ART_Y + ART - 1 - dy]);
+      canvas.drawPixel(ART_X + ART - 1 - dx, ART_Y + ART - 1 - dy, bg[ART_Y + ART - 1 - dy]);
+    }
+}
+
+// 見えない操作の知らせ：上の帯の真ん中（「Volumio」と電池の間）
+void drawHint() {
+  if (hintDue) {
+    hintDue = false;
+    if (hintCount < HINT_TIMES) {
+      hintUntil = millis() + 4500;
+      prefs.putUChar("hint", ++hintCount);
+    }
+  }
+  if (millis() >= hintUntil) return;
+  const char* s = TR("次の曲・アルバム", "Up next, Albums");
+  canvas.setFont(&fonts::lgfxJapanGothicP_12);
+  canvas.setTextColor(C_WHITE);
+  canvas.setTextDatum(top_left);
+  int x = (W - (canvas.textWidth(s) + 14)) / 2;
+  canvas.fillTriangle(x, HEAD_Y + 3, x + 8, HEAD_Y + 3, x + 4, HEAD_Y + 9, C_WHITE);
+  canvas.drawString(s, x + 14, HEAD_Y);
+}
+void knowHint() {                     // なぞって（曲名をたたいて）開けたら、もう知らせない
+  hintUntil = 0;
+  if (hintCount == HINT_KNOWN) return;
+  hintCount = HINT_KNOWN;
+  prefs.putUChar("hint", hintCount);
+}
+
 void drawPlayer(const volumio::Now& n) {
   marqueeActive = false;
   for (int y = 0; y < H; y++) canvas.drawFastHLine(0, y, W, bg[y]);
@@ -494,17 +636,9 @@ void drawPlayer(const volumio::Now& n) {
   iconBattery(W - M - 23, HEAD_Y + 1, batteryLevel, lowBattery, C_SMALL);
   iconWifi(W - M - 23 - 6 - 7, HEAD_Y + 11, C_SMALL);
 
-  // ジャケット（角の丸み 6。角の外は背景の色で塗る）
-  art.pushSprite(&canvas, ART_X, ART_Y);
-  for (int dy = 0; dy < 6; dy++)
-    for (int dx = 0; dx < 6; dx++) {
-      int ox = 6 - dx, oy = 6 - dy;
-      if (ox * ox + oy * oy <= 36) continue;
-      canvas.drawPixel(ART_X + dx, ART_Y + dy, bg[ART_Y + dy]);
-      canvas.drawPixel(ART_X + ART - 1 - dx, ART_Y + dy, bg[ART_Y + dy]);
-      canvas.drawPixel(ART_X + dx, ART_Y + ART - 1 - dy, bg[ART_Y + ART - 1 - dy]);
-      canvas.drawPixel(ART_X + ART - 1 - dx, ART_Y + ART - 1 - dy, bg[ART_Y + ART - 1 - dy]);
-    }
+  drawCover();
+  drawHint();
+  peekTouch();
 
   // 曲名・アーティスト・アルバム（3行 72 点を、ジャケットの上からボタンの上 4 までの真ん中に）
   if (n.title != shownTitle) {
@@ -749,6 +883,14 @@ void setTab(QTab t) {
   }
 }
 
+// 行き先へなめらかに寄せる（残りの距離が 55 ミリ秒ごとに約 1/3 になる。全部で 0.25 秒ほど）
+float approach(float pos, float to, uint32_t& at) {
+  uint32_t now = millis();
+  pos += (to - pos) * (1 - expf(-(float)(now - at) / 55));
+  at = now;
+  return fabsf(to - pos) < 1.5f ? to : pos;
+}
+
 void drawQueue(const volumio::Now& n) {
   marqueeActive = false;
   refreshQueue();
@@ -762,7 +904,7 @@ void drawQueue(const volumio::Now& n) {
     uint32_t dt = min<uint32_t>(now - qVelAt, 100);
     qVelAt = now;
     qScroll += qVel * dt;
-    qVel *= powf(0.996f, dt);
+    qVel *= powf(0.998f, dt);           // スマホの一覧と同じ減り方
     if (fabsf(qVel) < 0.03f || qScroll <= 0 || qScroll >= maxScroll()) qVel = 0;
   }
   if (qTab == QTab::Albums && aCount) {
@@ -772,7 +914,13 @@ void drawQueue(const volumio::Now& n) {
       if (aCurrent >= 0) qScroll = A_PAD + (aCurrent / A_COLS) * A_ROW - ((Q_BOTTOM - Q_Y) - A_ROW) / 2;
     }
   }
-  qScroll = constrain(qScroll, 0.0f, maxScroll());
+  // 端を越えて引っぱった分は、離したら戻る
+  float edge = constrain(qScroll, 0.0f, maxScroll());
+  if (qDragging) qPullAt = millis();
+  else if (qVel == 0 && !aWantCenter && qPulled) {
+    qScroll = approach(qScroll, edge, qPullAt);
+    qPulled = qScroll != edge;
+  } else qScroll = edge;
   for (int y = 0; y < H; y++) canvas.drawFastHLine(0, y, W, bg[y]);
 
   // 見出し：左半分「次の曲」、右半分「アルバム」。名前 16 のあとに数 12。今のほうは白で、下に細い線（左右 12 空ける）
@@ -811,7 +959,7 @@ void drawQueue(const volumio::Now& n) {
                       W / 2, 104);
     canvas.setFont(&fonts::lgfxJapanGothicP_12);
     canvas.setTextColor(C_SMALL);
-    canvas.drawString(TR("長押しし直すと、もう一度もらいに行きます", "Long-press again to retry"), W / 2, 128);
+    canvas.drawString(TR("開き直すと、もう一度もらいに行きます", "Close and open again to retry"), W / 2, 128);
   } else if (loading) {
     int a = (millis() / 3) % 360;
     canvas.fillArc(W / 2, 100, 10, 8, a, a + 270, C_SMALL);
@@ -820,6 +968,7 @@ void drawQueue(const volumio::Now& n) {
     canvas.drawString(TR("この先の曲はありません", "Nothing queued after this"), W / 2, 114);
   }
 
+  peekTouch();
   // 中身（見えている所だけ描く）。上 32〜208 の外ははみ出さない
   constexpr int kWant = 12;
   String arts[kWant];
@@ -875,7 +1024,7 @@ void drawQueue(const volumio::Now& n) {
   // 送れるときは、右の端に今どのあたりかを細い棒で出す
   if (maxScroll() > 0) {
     int vis = Q_BOTTOM - Q_Y, track = vis - 8, bar = max(16, track * vis / contentHeight());
-    int top = Q_Y + 4 + (int)((track - bar) * qScroll / maxScroll());
+    int top = Q_Y + 4 + (int)((track - bar) * edge / maxScroll());
     canvas.fillRoundRect(W - 5, top, 3, bar, 1, (aScrubbing && qTab == QTab::Albums) ? C_WHITE : C_SMALL);
   }
   // 頭文字で飛んでいる間は、真ん中に大きく頭文字を出す（56 角、角の丸み 8）
@@ -916,6 +1065,195 @@ void openQueue(const volumio::Now& n) {
 void closeQueue() {
   view = View::Player;
   queuePressed = -1;
+}
+
+// ---------- 一覧の動き ----------
+// 今の画面（canvas）を spare に移して、行き先の画面を canvas に描く。spare が取れなかったときは動かさずに替える
+bool keepFrame() {
+  if (!spare.getBuffer()) return false;
+  memcpy(spare.getBuffer(), canvas.getBuffer(), canvas.bufferLength());
+  return true;
+}
+
+void startSlide(Slide::Kind kind, float from, float to, bool drag) {
+  slide.kind = kind;
+  slide.pos = from;
+  slide.to = to;
+  slide.shown = (int)from;
+  slide.drag = drag;
+  slide.at = millis();
+}
+
+// 一覧を上から降ろす。drag なら指についてくる
+void slideOpen(const volumio::Now& n, bool drag) {
+  const auto& t = M5.Touch.getDetail();
+  uint32_t since = drag ? pressAt : 0;
+  bool kept = keepFrame();
+  slide.speed.start(drag ? t.y - originY : 0, t.y - originY, since);
+  openQueue(n);
+  if (!n.title.length()) setTab(QTab::Albums);   // 曲が選ばれていないときは、選べるようにアルバムから
+  if (!kept) return;
+  drawQueue(n);
+  slide.over = &canvas;
+  slide.under = &spare;
+  slide.opening = true;
+  startSlide(Slide::Sheet, 0, H, drag);
+}
+
+// 一覧を上へ戻す
+void slideClose(const volumio::Now& n, bool drag) {
+  queuePressed = -1;
+  if (!keepFrame()) {
+    closeQueue();
+    return;
+  }
+  const auto& t = M5.Touch.getDetail();
+  slide.speed.start(H + (drag ? t.y - originY : 0), t.y - originY, drag ? pressAt : 0);
+  drawPlayer(n);
+  slide.over = &spare;
+  slide.under = &canvas;
+  slide.opening = false;
+  startSlide(Slide::Sheet, H, 0, drag);
+}
+
+void slideTab(QTab t, const volumio::Now& n, bool drag) {
+  if (t == qTab) return;
+  const auto& touch = M5.Touch.getDetail();
+  int moved = drag ? abs(touch.x - originX) : 0;
+  slide.speed.start(moved, moved, drag ? pressAt : 0);
+  slideScroll = qScroll;
+  qVel = 0;
+  bool kept = keepFrame();
+  setTab(t);
+  if (!kept) return;
+  drawQueue(n);
+  slide.over = &canvas;
+  slide.under = &spare;
+  slide.dir = t == QTab::Albums ? 1 : -1;
+  startSlide(Slide::Tabs, 0, W, drag);
+}
+
+// 動き終わった（途中で触られたときは、その場で終わらせる）
+void endSlide() {
+  if (slide.kind == Slide::Sheet && slide.to == 0) closeQueue();
+  if (slide.kind == Slide::Tabs && slide.to == 0) {   // やめた：元の一覧に戻す
+    setTab(slide.dir > 0 ? QTab::Next : QTab::Albums);
+    qScroll = slideScroll;
+    aWantCenter = false;
+  }
+  slide.kind = Slide::None;
+}
+
+// 指についてくる間と、離したところ
+void readSlideInput() {
+  const auto& t = M5.Touch.getDetail();
+  float d = slide.kind == Slide::Tabs ? -slide.dir * (t.x - originX) : t.y - originY;
+  if (t.isPressed()) {
+    float from = slide.kind == Slide::Sheet && !slide.opening ? H : 0;
+    slide.pos = constrain(from + d, 0.0f, float(slide.kind == Slide::Tabs ? W : H));
+    slide.speed.feed(slide.pos);
+    return;
+  }
+  slide.drag = false;
+  slide.at = millis();
+  float v = slide.speed.v;
+  if (slide.kind == Slide::Tabs) slide.to = goes(slide.pos, v, TAB_GO) ? W : 0;
+  else if (slide.opening) slide.to = goes(slide.pos, v, SHEET_GO) ? H : 0;
+  else slide.to = goes(H - slide.pos, -v, SHEET_GO) ? 0 : H;
+  if (slide.kind == Slide::Tabs ? slide.to == W : slide.to == (slide.opening ? H : 0)) {
+    buzz(30);
+    if (slide.kind == Slide::Sheet && slide.opening) knowHint();
+  }
+}
+
+// 1 こま送る。sx・sy は焼き付き対策のずれ。変わった所だけを送る
+void drawSlide(int sx, int sy) {
+  if (!slide.drag) slide.pos = approach(slide.pos, slide.to, slide.at);
+  int p = (int)slide.pos;
+  if (slide.kind == Slide::Sheet) {
+    if (p > 0) {
+      M5.Display.setClipRect(0, 0, W, p);
+      slide.over->pushSprite(sx, sy + p - H);
+      if (p < H) M5.Display.drawFastHLine(0, p - 1, W, lighten(bg[RULE_Y], 0.3f));   // 下の画面と見分ける端の線
+    }
+    if (p < slide.shown) {
+      M5.Display.setClipRect(0, p, W, slide.shown - p);
+      slide.under->pushSprite(sx, sy);
+    }
+  } else {
+    int x = -slide.dir * p;                       // 前の一覧のずれ
+    int seam = slide.dir > 0 ? W - p : p;         // 2枚の境目
+    M5Canvas* left = slide.dir > 0 ? slide.under : slide.over;
+    M5Canvas* right = slide.dir > 0 ? slide.over : slide.under;
+    int lx = slide.dir > 0 ? x : x - W, rx = lx + W;
+    if (seam > 0) {
+      M5.Display.setClipRect(0, Q_Y, seam, Q_BOTTOM - Q_Y);
+      left->pushSprite(sx + lx, sy);
+    }
+    if (seam < W) {
+      M5.Display.setClipRect(seam, Q_Y, W - seam, Q_BOTTOM - Q_Y);
+      right->pushSprite(sx + rx, sy);
+    }
+  }
+  M5.Display.clearClipRect();
+  slide.shown = p;
+  if (!slide.drag && slide.pos == slide.to) endSlide();
+}
+
+// ---------- 左右になぞる曲送り ----------
+bool coverMoving() { return cover.phase != Cover::Still && cover.phase != Cover::Wait; }
+
+void startCover(int dir, float dx, const volumio::Now& n) {
+  cover.phase = Cover::Drag;
+  cover.dir = dir;
+  cover.x = dx;
+  cover.speed.start(dx, dx, pressAt);
+  refreshQueue();                        // ランダム再生のときは、次の曲が一覧の順とは限らないので見せない
+  cover.nextArt = !n.random && qReady && !qFailed && qListPos == n.position && qCount ? qItems[0].art : String("");
+}
+
+// 送ると決めた：ジャケットを外へ抜き、Volumio に頼む
+void commitCover(const volumio::Now& n) {
+  cover.phase = Cover::Out;
+  cover.at = millis();
+  cover.uri = n.uri;
+  cover.title = n.title;
+  cover.position = n.position;
+  cover.art = artVersion;
+}
+
+// 1 こま分進める
+void stepCover(const volumio::Now& n) {
+  uint32_t now = millis();
+  switch (cover.phase) {
+    case Cover::Out:
+      cover.x = approach(cover.x, -cover.dir * (ART + COVER_GAP), cover.at);
+      if (cover.x == -cover.dir * (ART + COVER_GAP)) {
+        cover.phase = Cover::Wait;
+        cover.at = now;
+      }
+      break;
+    case Cover::Wait:
+      // となりのジャケットがもう真ん中に来ているときは、本物に替わったら終わり（同じアルバムなら見た目は同じ）
+      if (cover.peek) {
+        if (artVersion != cover.art || now - cover.at > 1500) cover.phase = Cover::Still;
+        break;
+      }
+      // 見せていないときは、曲が替わるのを待つ。同じアルバムの曲はジャケットが替わらないので、曲のほうも見る。
+      if (n.uri != cover.uri || n.title != cover.title || n.position != cover.position || artVersion != cover.art ||
+          now - cover.at > 1500) {       // この先に曲が無いときなどは、1.5 秒で戻す
+        cover.phase = Cover::In;
+        cover.x = cover.dir * ART;
+        cover.at = now;
+      }
+      break;
+    case Cover::In:
+    case Cover::Back:
+      cover.x = approach(cover.x, 0, cover.at);
+      if (cover.x == 0) cover.phase = Cover::Still;
+      break;
+    default: break;
+  }
 }
 
 // ---------- LED（M5GO Bottom2） ----------
@@ -974,7 +1312,7 @@ Hit hitAt(int x, int y) {
   if (y >= BTN_Y + BTN + 4) return H_SEEK;  // 再生位置のバーと時間の所（168〜210）
   bool art = x >= ART_X && x < ART_X + ART && y >= ART_Y && y < ART_Y + ART;
   bool text = x >= TEXT_X && y >= ART_Y && y < BTN_Y - 4;
-  return art || text ? H_TAP : H_NONE;
+  return art ? H_TAP : text ? H_TEXT : H_NONE;
 }
 
 void flash(int icon) {
@@ -1008,6 +1346,54 @@ int queueHit(int x, int y) {
   return i < rowCount() ? i : -1;
 }
 
+// 一覧の上でたたいた所（queueHit の番号）を動かす
+void queueTap(int h, const volumio::Now& n) {
+  if (h >= Q_TAB) {                       // 見出し：切り替える
+    buzz(30);
+    slideTab(h == Q_TAB ? QTab::Next : QTab::Albums, n, false);
+    return;
+  }
+  if (!n.reachable) {
+    buzz(140);
+    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    return;
+  }
+  buzz(40);
+  if (h == Q_STRIP) slideClose(n, false);
+  if (h == Q_STRIP + 1) volumio::togglePlay();
+  if (h == Q_STRIP + 2) volumio::next();
+  if (h < Q_STRIP && qTab == QTab::Next && qShowing && h < qCount) {
+    volumio::playAt(qItems[h].index);   // たたいた曲から流して、元の画面に戻る
+    slideClose(n, false);
+  }
+  if (h < Q_STRIP && qTab == QTab::Albums && h < aCount) {
+    sweepUntil = millis() + 900;
+    volumio::playAlbum(h);              // たたいたアルバムを1曲目から流して、元の画面に戻る
+    showToast(TR("アルバムを流す用意をしています", "Getting the album ready"), "", 4000);
+    slideClose(n, false);
+  }
+}
+
+// 描いている間に素早くなぞった：同じ向きへ、勢いで動かす。y はなぞり始めた高さ
+void queueSweep(int y, int dx, int dy, const volumio::Now& n) {
+  if (y >= Q_BOTTOM) {
+    if (dy < -abs(dx)) slideClose(n, false);
+  } else if (abs(dx) > abs(dy)) {
+    slideTab(dx < 0 ? QTab::Albums : QTab::Next, n, false);
+  } else if (y >= Q_Y) {
+    aWantCenter = false;
+    qScroll = constrain(qScroll - dy, 0.0f, maxScroll());
+    qVel = -dy / float(max<uint32_t>(millis() - pressAt, 30));
+    qVelAt = millis();
+  }
+}
+
+// 端を越えて引っぱった量を、だんだん重くする（スマホの一覧と同じ式）
+float stretch(float over) {
+  constexpr float view = Q_BOTTOM - Q_Y;
+  return (1 - 1 / (over * 0.55f / view + 1)) * view;
+}
+
 // 一覧：上下になぞると送る（8 点より動いたら、なぞったとみなし、行は選ばない）。たたいた行から流す
 void readQueueInput(const volumio::Now& n) {
   bool a = M5.BtnA.wasClicked(), b = M5.BtnB.wasClicked(), c = M5.BtnC.wasClicked();
@@ -1016,9 +1402,24 @@ void readQueueInput(const volumio::Now& n) {
   if (a || b || c) {
     if (!wake()) return;
     buzz(40);
-    if (a) closeQueue();
+    if (a) slideClose(n, false);
     if (b) volumio::togglePlay();
     if (c) volumio::next();
+    return;
+  }
+  // 描いている間に触れて離した（M5Unified からは見えなかった）もの
+  if (quickOnly(t)) {
+    int x = quick.x, y = quick.y, dx = quick.lx - x, dy = quick.ly - y;
+    quick.seen = false;
+    if (!wake()) return;
+    if (max(abs(dx), abs(dy)) >= DRAG_PX) {
+      if (y < H) queueSweep(y, dx, dy, n);
+    } else if (qVel != 0) {
+      qVel = 0;
+    } else {
+      int h = queueHit(x, y);              // 画面の下の赤い点（240 から下）も、帯の絵と同じ
+      if (h >= 0) queueTap(h, n);
+    }
     return;
   }
   // アルバムで右の端を押したら、頭文字で飛ぶ（行やパネルは選ばない）
@@ -1037,32 +1438,54 @@ void readQueueInput(const volumio::Now& n) {
     if (t.wasReleased() || !t.isPressed()) aScrubbing = false;
     return;
   }
-  if (t.wasPressed() && t.base_y < H) {
-    queuePressed = wake() ? queueHit(t.x, t.y) : -1;
+  if (t.wasPressed() && originY < H) {
+    queuePressed = wake() ? queueHit(originX, originY) : -2;   // -2 は画面を戻すだけの1回目（なぞる操作にもしない）
     qScrollStart = qScroll;
     qDragging = false;
-    if (qVel != 0) queuePressed = -1;       // 勢いで送っている途中に触ったら、止めるだけ（行は選ばない）
+    if (qVel != 0 && queuePressed >= 0) queuePressed = -1;   // 勢いで送っている途中に触ったら、止めるだけ（行は選ばない）
     qVel = 0;
     qLastScroll = qScroll;
     qLastAt = millis();
   }
-  // 一覧を左右に大きくなぞると、「次の曲」と「アルバム」を切り替える（見出しをたたかなくてよい）
-  if (t.isPressed() && !qDragging && t.base_y >= Q_Y && t.base_y < Q_BOTTOM && !qSwiped) {
-    int dx = t.x - t.base_x, dy = t.y - t.base_y;
-    if (abs(dx) > 60 && abs(dx) > abs(dy) * 2) {
-      qSwiped = true;
+  if (t.wasPressed()) {
+    gestureOk = originY < H && queuePressed != -2;
+    pressAt = millis();
+  }
+  if (t.isPressed() && gestureOk && !qDragging) {
+    int dx = t.x - originX, dy = t.y - originY;
+    // 一覧を左右になぞると、「次の曲」と「アルバム」が指についてきて入れ替わる（見出しをたたいてもよい）
+    if (originY < Q_BOTTOM && abs(dx) >= DRAG_PX && abs(dx) > abs(dy)) {
+      gestureOk = false;
       queuePressed = -1;
-      buzz(30);
-      setTab(dx < 0 ? QTab::Albums : QTab::Next);
+      QTab to = dx < 0 ? QTab::Albums : QTab::Next;
+      if (to != qTab) {
+        slideTab(to, n, true);
+        return;
+      }
+    }
+    // 下の細い帯から上へなぞると、一覧が指についてきて閉じる
+    if (originY >= Q_BOTTOM && dy <= -DRAG_PX && abs(dy) > abs(dx)) {
+      gestureOk = false;
+      slideClose(n, true);
+      return;
     }
   }
-  if (t.wasReleased()) qSwiped = false;
-  if (t.isPressed() && !qSwiped && t.base_y >= Q_Y && t.base_y < Q_BOTTOM && rowCount()) {
-    int dy = t.y - t.base_y;
-    if (abs(dy) > 8 && abs(dy) >= abs(t.x - t.base_x)) qDragging = true;
+  // 描いている間に素早くなぞって離した：同じ向きへ、勢いで動かす
+  if (t.wasReleased() && gestureOk && !qDragging && sweptUnseen(DRAG_PX)) {
+    int dx = quick.lx - originX, dy = quick.ly - originY;
+    gestureOk = false;
+    queuePressed = -1;
+    queueSweep(originY, dx, dy, n);
+    return;
+  }
+  if (t.isPressed() && gestureOk && originY >= Q_Y && originY < Q_BOTTOM && rowCount()) {
+    int dy = t.y - originY;
+    if (abs(dy) > 8 && abs(dy) >= abs(t.x - originX)) qDragging = true;
     if (qDragging) {
       aWantCenter = false;                   // 自分で送り始めたら、今のアルバムへは飛ばない
-      qScroll = constrain(qScrollStart - dy, 0.0f, maxScroll());
+      float want = qScrollStart - dy, edge = constrain(want, 0.0f, maxScroll());
+      qPulled = want != edge;
+      qScroll = want < edge ? edge - stretch(edge - want) : edge + stretch(want - edge);
       uint32_t now = millis();
       if (now - qLastAt >= 15) {            // 速さを少しならして測る
         float v = (qScroll - qLastScroll) / (now - qLastAt);
@@ -1077,39 +1500,16 @@ void readQueueInput(const volumio::Now& n) {
     queuePressed = -1;
     if (qDragging) {
       qDragging = false;
-      if (millis() - qLastAt > 80) qVel = 0;   // 止めてから離したときは、勢いをつけない
+      if (millis() - qLastAt > 120 || qPulled) qVel = 0;   // 止めてから離したときや、端を越えているときは、勢いをつけない
       qVelAt = millis();
       return;
     }
     if (queueHit(t.x, t.y) != h) return;
-    if (h >= Q_TAB) {                       // 見出し：切り替える
-      buzz(30);
-      setTab(h == Q_TAB ? QTab::Next : QTab::Albums);
-      return;
-    }
-    if (!n.reachable) {
-      buzz(140);
-      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
-      return;
-    }
-    buzz(40);
-    if (h == Q_STRIP) closeQueue();
-    if (h == Q_STRIP + 1) volumio::togglePlay();
-    if (h == Q_STRIP + 2) volumio::next();
-    if (h < Q_STRIP && qTab == QTab::Next && qShowing && h < qCount) {
-      volumio::playAt(qItems[h].index);   // たたいた曲から流して、元の画面に戻る
-      closeQueue();
-    }
-    if (h < Q_STRIP && qTab == QTab::Albums && h < aCount) {
-      sweepUntil = millis() + 900;
-      volumio::playAlbum(h);              // たたいたアルバムを1曲目から流して、元の画面に戻る
-      showToast(TR("アルバムを流す用意をしています", "Getting the album ready"), "", 4000);
-      closeQueue();
-    }
+    queueTap(h, n);
   }
   if (t.wasReleased() && qDragging) {     // 行の外から始めてなぞったときも、同じく勢いをつける
     qDragging = false;
-    if (millis() - qLastAt > 80) qVel = 0;
+    if (millis() - qLastAt > 120 || qPulled) qVel = 0;
     qVelAt = millis();
   }
 }
@@ -1760,11 +2160,54 @@ void likeByDoubleTap(const volumio::Now& n) {
   volumio::toggleLike();
 }
 
+// 曲名の所をたたく：次に流れる曲の一覧
+void openByTap(const volumio::Now& n) {
+  if (!n.reachable) {
+    buzz(140);
+    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    return;
+  }
+  buzz(40);
+  knowHint();
+  slideOpen(n, false);
+}
+
+// 画面を描いている間に始まって終わった、素早いなぞり
+void quickSwipe(int dx, int dy, const volumio::Now& n) {
+  if (abs(dy) >= abs(dx)) {
+    if (dy > 0) openByTap(n);
+    return;
+  }
+  if (!n.reachable) {
+    buzz(140);
+    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    return;
+  }
+  startCover(dx < 0 ? 1 : -1, 0, n);
+  commitCover(n);
+  doTransport(dx < 0 ? H_NEXT : H_PREV, n);
+}
+
 void readInput(const volumio::Now& n) {
+  const auto& touch = M5.Touch.getDetail();
+  if (touch.wasPressed()) {
+    originX = quick.seen ? quick.x : touch.base_x;
+    originY = quick.seen ? quick.y : touch.base_y;
+  }
   // 横の電源ボタン：短く押すと画面を消す・つける
   if (M5.BtnPWR.wasClicked()) {
     lastInput = millis();
     setScreen(screen == Screen::Off ? Screen::On : Screen::Off);
+  }
+  // 一覧が動いている途中：指についている間はその位置を追い、離したあとの動きの途中で触られたら、終わらせてから受け取る
+  if (slide.kind != Slide::None) {
+    if (slide.drag) {
+      lastInput = millis();
+      readSlideInput();
+      return;
+    }
+    if (!M5.Touch.getDetail().wasPressed()) return;
+    endSlide();
   }
   if (view == View::Queue) {
     readQueueInput(n);
@@ -1804,13 +2247,11 @@ void readInput(const volumio::Now& n) {
 
   // 画面に触れる
   //   ボタンと細い帯の絵：押した所を光らせ、離したときに同じ所の上なら動かす
-  //   ジャケットと文字の所：1回たたくと再生／一時停止（2回目が来ないのを 0.3 秒待つ）、
+  //   曲名の所：たたくと次に流れる曲。ジャケット：1回たたくと再生／一時停止（2回目が来ないのを 0.3 秒待つ）、
   //   離してから 0.3 秒以内にもう一度押すと、その場でいいね
   const auto& t = M5.Touch.getDetail();
   // 描いている間だけ触れていた短いタップ（M5Unified からは見えなかったもの）を、たたいたことにする
-  if (quick.seen && millis() - touchSeenAt > 150 && !t.isPressed() && !t.wasPressed() && !t.wasReleased() && !a && !b &&
-      !c && !M5.BtnA.isPressed() &&
-      !M5.BtnB.isPressed() && !M5.BtnC.isPressed() && pressed == H_NONE) {
+  if (quickOnly(t) && !a && !b && !c && pressed == H_NONE) {
     int qx = quick.x, qy = quick.y;
     quick.seen = false;
     if (!wake()) return;
@@ -1828,7 +2269,14 @@ void readInput(const volumio::Now& n) {
       return;
     }
     Hit h = hitAt(qx, qy);
-    if (h == H_TAP) {
+    int dx = quick.lx - qx, dy = quick.ly - qy;
+    if (max(abs(dx), abs(dy)) >= DRAG_PX) {  // 描いている間に素早くなぞった
+      if (h < H_SEEK) quickSwipe(dx, dy, n);
+      return;
+    }
+    if (h == H_TEXT) {
+      openByTap(n);
+    } else if (h == H_TAP) {
       if (tapAt && millis() - tapAt < DOUBLE_MS) {
         tapAt = 0;
         likeByDoubleTap(n);
@@ -1840,14 +2288,51 @@ void readInput(const volumio::Now& n) {
     }
     return;
   }
-  if (t.wasPressed() && t.base_y < H) {
-    pressed = wake() ? hitAt(t.x, t.y) : H_NONE;
+  if (t.wasPressed() && originY < H) {
+    bool awake = wake();
+    pressed = awake ? hitAt(originX, originY) : H_NONE;
+    gestureOk = awake && pressed < H_SEEK && !coverMoving();   // バーの上は再生位置、下の帯は長押しに使うので、なぞる操作にしない
     pressAt = millis();
     if (pressed == H_TAP && tapAt && millis() - tapAt < DOUBLE_MS) {
       tapAt = 0;
       pressed = H_NONE;
       likeByDoubleTap(n);
     }
+  }
+  // なぞる：12 点動いたら、向きの大きいほうに決める。たたく・長押しは無かったことにする
+  if (t.isPressed() && gestureOk) {
+    int dx = t.x - originX, dy = t.y - originY;
+    if (max(abs(dx), abs(dy)) >= DRAG_PX) {
+      gestureOk = false;
+      pressed = H_NONE;
+      bool side = abs(dx) > abs(dy);
+      if (!n.reachable && (side || dy > 0)) {
+        buzz(140);
+        showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      } else if (side) {
+        startCover(dx < 0 ? 1 : -1, dx, n);
+      } else if (dy > 0) {
+        slideOpen(n, true);
+        return;
+      }
+    }
+  }
+  if (cover.phase == Cover::Drag) {
+    int dx = t.x - originX;
+    if (t.isPressed()) {
+      cover.x = constrain(dx, -ART, ART);
+      if (dx) cover.dir = dx < 0 ? 1 : -1;   // 指が反対側へ行ったら、向きも替わる
+      cover.speed.feed(cover.x);
+    } else {
+      if (goes(fabsf(cover.x), -cover.dir * cover.speed.v, COVER_GO)) {
+        commitCover(n);
+        doTransport(cover.dir > 0 ? H_NEXT : H_PREV, n);
+      } else {
+        cover.phase = Cover::Back;
+        cover.at = millis();
+      }
+    }
+    return;
   }
   // 再生位置：なぞっている間は指の所を出し、離したらそこへ飛ぶ
   if (pressed == H_SEEK && n.durationS) {
@@ -1875,16 +2360,16 @@ void readInput(const volumio::Now& n) {
   }
 
   // 長押し：ジャケットや文字の所は次に流れる曲の一覧、ハートのボタンはいいねした曲からおまかせ
-  if ((pressed == H_TAP || pressed == H_LIKE) && t.isPressed() && millis() - pressAt >= LONG_MS &&
-      abs(t.x - t.base_x) < 16 && abs(t.y - t.base_y) < 16) {
+  if ((pressed == H_TAP || pressed == H_TEXT || pressed == H_LIKE) && t.isPressed() && millis() - pressAt >= LONG_MS &&
+      abs(t.x - originX) < 16 && abs(t.y - originY) < 16) {
     Hit h = pressed;
     pressed = H_NONE;                      // 離したときには何もしない
     if (!n.reachable) {
       buzz(140);
       showToast(TR("Volumio に届きません", "Can't reach Volumio"));
-    } else if (h == H_TAP) {
+    } else if (h != H_LIKE) {
       buzz(80);
-      openQueue(n);
+      slideOpen(n, false);
     } else if (!volumio::busy()) {
       buzz(80);
       sweepUntil = millis() + 900;
@@ -1892,12 +2377,22 @@ void readInput(const volumio::Now& n) {
       showToast(TR("いいねした曲から選んでいます", "Picking from liked songs"), "", 4000);
     }
   }
+  if (t.wasReleased() && gestureOk && pressed != H_NONE && sweptUnseen(DRAG_PX)) {
+    gestureOk = false;
+    pressed = H_NONE;
+    quickSwipe(quick.lx - originX, quick.ly - originY, n);
+    return;
+  }
   if (t.wasReleased() && pressed != H_NONE) {
     Hit h = pressed;
     pressed = H_NONE;
-    bool still = abs(t.x - t.base_x) < 16 && abs(t.y - t.base_y) < 16;
+    bool still = abs(t.x - originX) < 16 && abs(t.y - originY) < 16;
     if (h == H_TAP) {
       if (still) tapAt = millis();
+      return;
+    }
+    if (h == H_TEXT) {
+      if (still) openByTap(n);
       return;
     }
     if (hitAt(t.x, t.y) != h) return;
@@ -1962,6 +2457,9 @@ void setup() {
   canvas.setPsram(true);
   canvas.setColorDepth(16);
   canvas.createSprite(W, H);
+  spare.setPsram(true);
+  spare.setColorDepth(16);
+  if (!spare.createSprite(W, H)) Serial.println("[encore] 動き用の画面のメモリが取れない（動かさずに替える）");
   art.setPsram(true);
   art.setColorDepth(16);
   art.createSprite(ART, ART);
@@ -1971,6 +2469,7 @@ void setup() {
   prefs.begin("encore", false);
   // 無いキーを読むと記録にエラーが出るので、あるときだけ読む
   i18n::en = prefs.isKey("lang") && prefs.getUChar("lang") == 1;
+  hintCount = prefs.isKey("hint") ? prefs.getUChar("hint") : 0;
   ledsOn = !prefs.isKey("led") || prefs.getUChar("led") == 1;
   if (ledsOn) {
     leds.begin();
@@ -2098,13 +2597,32 @@ void loop() {
   static uint32_t frameAt = 0;
   bool moving = t < toastUntil || volumio::busy() || !n.reachable || marqueeActive || pressed != H_NONE || scrubDir || t < flashUntil ||
                 view != View::Player;
-  bool scrolling = view == View::Queue && (qDragging || qVel != 0);
+  bool scrolling = view == View::Queue && (qDragging || qPulled || qVel != 0);
   // 曲名が流れているだけのときは 20 こま／秒で十分（1 こまに 2 点ほど進む）。描く回数を減らして電池と動きの余裕を作る
   bool onlyText = view == View::Player && marqueeActive && t >= toastUntil && !volumio::busy() && n.reachable &&
                   pressed == H_NONE && t >= flashUntil;
-  uint32_t every = scrolling ? 30 : onlyText ? 50 : moving ? 40 : 500;   // 一覧をなぞっている間は、こまを少し増やす
+  // 一覧やジャケットが動いている間は、送れるだけ速く。動く所だけを送るので、全部を描き直すより速い
+  bool sliding = slide.kind != Slide::None;
+  if (cover.phase == Cover::Wait) stepCover(n);
+  uint32_t every = sliding || coverMoving() ? 15 : scrolling ? 30 : onlyText ? 50 : moving ? 40 : 500;   // 一覧をなぞっている間は、こまを少し増やす
   if (screen != Screen::Off && t - frameAt >= every) {
     frameAt = t;
+    // 焼き付き対策：同じ所に同じ絵が出続けないよう、画面全体を 1 点ずつ円を描くようにずらす。
+    static const int8_t SHIFT[8][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}};
+    const int8_t* d = SHIFT[(t / SHIFT_MS) % 8];
+    if (sliding) {
+      drawSlide(d[0], d[1]);
+      if (slide.kind == Slide::None) frameAt = 0;   // 動き終わったら、すぐにいつもの描き方へ
+      return;
+    }
+    if (coverMoving() && view == View::Player && n.reachable) {
+      stepCover(n);
+      drawCover();
+      M5.Display.setClipRect(ART_X + d[0], ART_Y + d[1], ART, ART);
+      canvas.pushSprite(d[0], d[1]);
+      M5.Display.clearClipRect();
+      return;
+    }
     if (view == View::Settings) drawSettings();
     else if (n.reachable && view == View::Queue) drawQueue(n);
     else if (n.reachable) drawPlayer(n);
@@ -2112,9 +2630,6 @@ void loop() {
       drawFull(false, TR("Volumio を探しています", "Looking for Volumio"), TR("Core2 と同じ Wi-Fi につながった", "It needs to be on the same"),
                TR("Volumio を見つけしだい使えます", "Wi-Fi as this Core2"));
     peekTouch();
-    // 焼き付き対策：同じ所に同じ絵が出続けないよう、画面全体を 1 点ずつ円を描くようにずらす。
-    static const int8_t SHIFT[8][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}};
-    const int8_t* d = SHIFT[(t / SHIFT_MS) % 8];
     // 送るのにも 30 ms ほどかかるので、上と下の半分に分けて、その間にも触れているかをのぞく
     M5.Display.setClipRect(0, 0, W, H / 2);
     canvas.pushSprite(d[0], d[1]);

@@ -29,6 +29,7 @@ namespace {
 
 constexpr int kCount = 25;             // おまかせで入れる曲の数
 constexpr uint32_t kUndoMs = 6000;     // 「元に戻す」が使える長さ
+constexpr uint32_t kUndoAlbumMs = 15000;  // アルバムを流したあとは 15 秒（CM4Stack の画面と同じ）
 constexpr size_t kArtMax = 5600 * 1024;     // ジャケットの読み込みの上限（Volumio は 5MB までの絵を返すので、それより少し大きく）
 constexpr int kArt = 140;              // 画面のジャケットの大きさ（点）
 constexpr int kArtCache = 24;          // 覚えておくジャケットの数（1枚 約 39KB、PSRAM に置く）
@@ -1175,6 +1176,7 @@ void poll() {
     now_.uri = uri;
     now_.durationS = d["duration"] | 0;
     now_.position = d["position"] | 0;
+    now_.random = d["random"] | false;
     if (!hold) {
       now_.playing = playing;
       if (millis() >= seekHoldUntil_) {
@@ -1359,9 +1361,9 @@ void doPlayAlbum(int index) {
     toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
     return;
   }
-  undoUntil_ = undoValid_ ? millis() + kUndoMs : 0;
-  if (i18n::en) toast("Playing “" + title + "”", undoValid_ ? "Tap shuffle within 6 s to undo" : "");
-  else toast("「" + title + "」を流します", undoValid_ ? "6秒以内におまかせのボタンで元に戻せます" : "");
+  undoUntil_ = undoValid_ ? millis() + kUndoAlbumMs : 0;
+  if (i18n::en) toast("Playing “" + title + "”", undoValid_ ? "Tap shuffle within 15 s to undo" : "");
+  else toast("「" + title + "」を流します", undoValid_ ? "15秒以内におまかせのボタンで元に戻せます" : "");
 }
 
 void saveUndo() {
