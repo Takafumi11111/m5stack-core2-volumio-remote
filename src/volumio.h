@@ -16,6 +16,7 @@ struct Now {
   uint32_t fetchedAt = 0;      // 取った時刻（millis）。ここから再生位置を進めて見せる
   bool liked = false;
   int position = 0;            // 待ち行列の中で今の曲が何番目か（0 から）
+  bool random = false;         // Volumio のランダム再生（次の曲が待ち行列の順とは限らない）
   uint32_t artVersion = 0;     // ジャケットが替わるたびに増える
 };
 
