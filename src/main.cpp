@@ -24,6 +24,7 @@
 #include <new>
 #include <vector>
 
+#include "efont_tw.h"
 #include "volumio.h"
 #include "i18n.h"
 
@@ -315,6 +316,8 @@ String clockText(uint32_t s) {
 // 本体の日本語の字（lgfxJapanGothicP。IPA フォントを変換したもの）は第1水準の漢字までで、「琲」などの第2水準の漢字や、
 // 中国語・韓国語の字が無い（無い字は四角になる）。無い字は efont の同じくらいの大きさの字で描く。
 // 日本語・中国語（簡体字）・中国語（繁体字）・韓国語の順に探す
+// 繁体字は、ほかの efont に無いよく使う字だけ（丸ごと入れると、ESP32 が読めるデータの上限 4MB を超える）
+const lgfx::U8g2font efontTwMore_12(efont_tw_12), efontTwMore_16(efont_tw_16);
 constexpr int FACES = 5;
 struct Faces {
   const lgfx::IFont* f[FACES];             // 先のものから探す。f[0] はふつう本体の字
@@ -355,30 +358,30 @@ bool isHan(uint32_t cp) {
 }
 
 // s を描くときに、字を探す順。かなが無く、日本語の字に無い漢字がある文字（「我的锅」など）は中国語とみて、
-// 1字だけ形が変わらないよう、漢字を全部持っている中国語の字を先頭にする
+// 1字だけ形が変わらないよう、efont を先頭にする（簡体字の efont に全部あればそれ、無ければ日本語の efont から）
 Faces facesFor(const lgfx::IFont* main, const String& s) {
   Faces r = {{main}, {0}, 1};
   bool small = main == &fonts::lgfxJapanGothicP_12, big = main == &fonts::lgfxJapanGothicP_20;
   if (!small && !big && main != &fonts::lgfxJapanGothicP_16) return r;
   const lgfx::IFont* more[FACES - 1] = {
       small ? &fonts::efontJA_12 : &fonts::efontJA_16, small ? &fonts::efontCN_12 : &fonts::efontCN_16,
-      small ? &fonts::efontTW_12 : &fonts::efontTW_16, small ? &fonts::efontKR_12 : &fonts::efontKR_16};
+      small ? &efontTwMore_12 : &efontTwMore_16, small ? &fonts::efontKR_12 : &fonts::efontKR_16};
   for (const lgfx::IFont* f : more) {
     r.f[r.n] = f;
     r.dy[r.n++] = big ? 2 : 0;             // 20 の字の行に 16 の字を置くので、上下の真ん中にそろえる
   }
-  bool foreign = false, all[FACES] = {true, true, true, true, true};
+  bool foreign = false, simplified = true;
   for (const char* p = s.c_str(); *p;) {
     uint32_t cp = nextChar(p);
     if (cp >= 0x3041 && cp <= 0x30FA) return r;   // かながあれば日本語
     if (!isHan(cp)) continue;
     if (!hasGlyph(r.f[0], cp) && !hasGlyph(r.f[1], cp)) foreign = true;
-    for (int i = 2; i <= 3; i++) all[i] = all[i] && hasGlyph(r.f[i], cp);
+    if (!hasGlyph(r.f[2], cp)) simplified = false;
   }
-  int zh = !foreign ? 0 : all[2] ? 2 : all[3] ? 3 : 0;
-  if (zh) {
-    std::swap(r.f[0], r.f[zh]);
-    std::swap(r.dy[0], r.dy[zh]);
+  if (foreign) {
+    int first = simplified ? 2 : 1;
+    std::swap(r.f[0], r.f[first]);
+    std::swap(r.dy[0], r.dy[first]);
   }
   return r;
 }
