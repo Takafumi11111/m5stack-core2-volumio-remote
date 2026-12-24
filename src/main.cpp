@@ -2,7 +2,8 @@
 //
 //   画面の下の3つの赤い点（触って押すボタン）＝前の曲・再生／一時停止・次の曲
 //   画面のボタン：おまかせ再生（25 曲。直後の6秒だけ「元に戻す」に変わる）・いいね（Volumio のお気に入り）
-//   ジャケットを1回たたく＝再生／一時停止、2回たたく＝いいね。曲名の所をたたく＝次に流れる曲
+//   ジャケットの左の端をたたく＝前の曲、右の端＝次の曲、真ん中＝再生／一時停止（2回たたく＝いいね）
+//   曲名の所をたたく＝次に流れる曲
 //   左になぞる＝次の曲、右になぞる＝前の曲、下になぞる＝次に流れる曲とアルバムの一覧が上から降りてくる
 //   （一覧の中では、左右になぞって「次の曲」「アルバム」を切り替え、左の赤い点か、その上の「戻る」の絵で閉じる）
 //   画面の下の細い帯の絵をさわっても、赤い点と同じく動く
@@ -95,7 +96,7 @@ uint32_t vibeUntil = 0;
 // LED と電池
 uint32_t sweepUntil = 0;
 // 画面のどこをさわったか
-enum Hit { H_NONE, H_SHUFFLE, H_LIKE, H_TAP, H_TEXT, H_SEEK, H_PREV, H_TOGGLE, H_NEXT };
+enum Hit { H_NONE, H_SHUFFLE, H_LIKE, H_TAP, H_EDGE_PREV, H_EDGE_NEXT, H_TEXT, H_SEEK, H_PREV, H_TOGGLE, H_NEXT };
 int seekPreview = -1;    // 再生位置をなぞっている間の秒（-1 はなぞっていない）
 // 前の曲・次の曲の長押しで、再生位置を戻す・進める（押している間は seekPreview を動かし、離したらそこへ飛ぶ）
 int scrubDir = 0;        // -1 戻す・1 進める・0 していない
@@ -103,6 +104,10 @@ bool scrubTouch = false; // 画面の帯の絵を押している（false なら�
 uint32_t scrubStart = 0, scrubStepAt = 0;
 Hit pressed = H_NONE;    // 押している所（光らせる）
 uint32_t tapAt = 0;      // 1回たたいて離した時刻（2回目を待っている間）
+// 最後にジャケットをたたいた所。続けてたたく指が少しずれて境目をまたいでも、同じ所をたたいたことにする
+Hit coverTap = H_NONE;
+int coverTapX = 0;
+uint32_t coverTapAt = 0;
 
 // 短いタップの取りこぼし対策。画面を描いて送っている間（1 こま 30〜40 ms）は M5.update() が呼ばれないので、
 // その間に触れて離した短いタップは、M5Unified からは見えない。描く途中で触れているかを直接のぞいておき、
@@ -188,6 +193,10 @@ struct Cover {
   Speed speed;
 } cover;
 constexpr int COVER_GAP = 12;         // となりのジャケットとの間
+// ジャケットをたたく所：左から 56・52・56 点（約 7 mm ずつ）で、前の曲・再生／一時停止・次の曲。
+// 指で押すには小さめなので、端はジャケットの外の余白（12）まで押せるようにする
+constexpr int EDGE = 44;              // ジャケットの中での端の幅
+constexpr uint32_t MARK_MS = 4000;    // 触ってから、端の印を出しておく時間
 
 // 一覧が上から降りてくる・上へ戻る（Sheet）、「次の曲」と「アルバム」が左右に入れ替わる（Tabs）。
 // 毎こま描き直すと遅いので、動かす前と後の画面を1枚ずつ描いておき、ずらして送るだけにする
@@ -632,6 +641,14 @@ void drawCover() {
     canvas.clearClipRect();
   } else {
     art.pushSprite(&canvas, ART_X, ART_Y);
+  }
+  // 端をたたける印（触ってから 4 秒だけ）。なぞっている間は、下の曲送りの絵が隠れるので出さない
+  if (cover.phase != Cover::Drag && millis() - lastInput < MARK_MS) {
+    int y = ART_Y + ART / 2, l = ART_X + 24, r = ART_X + ART - 24;
+    canvas.fillCircle(l, y, 16, pressed == H_EDGE_PREV ? rgb(96, 96, 104) : rgb(24, 24, 28));
+    canvas.fillCircle(r, y, 16, pressed == H_EDGE_NEXT ? rgb(96, 96, 104) : rgb(24, 24, 28));
+    iconPrev(l - 1, y, C_WHITE);
+    iconNext(r + 1, y, C_WHITE);
   }
   for (int dy = 0; dy < 6; dy++)
     for (int dx = 0; dx < 6; dx++) {
@@ -1349,9 +1366,20 @@ Hit hitAt(int x, int y) {
     if (x >= BTN_X[i] - 4 && x < BTN_X[i] + BTN + 4 && y >= BTN_Y - 4 && y < BTN_Y + BTN + 4) return Hit(H_SHUFFLE + i);
   if (y >= RULE_Y) return x < W / 3 ? H_PREV : x < W * 2 / 3 ? H_TOGGLE : H_NEXT;   // 下の細い帯の絵
   if (y >= BTN_Y + BTN + 4) return H_SEEK;  // 再生位置のバーと時間の所（168〜210）
-  bool art = x >= ART_X && x < ART_X + ART && y >= ART_Y && y < ART_Y + ART;
-  bool text = x >= TEXT_X && y >= ART_Y && y < BTN_Y - 4;
-  return art ? H_TAP : text ? H_TEXT : H_NONE;
+  if (x < TEXT_X && y >= ART_Y && y < ART_Y + ART)
+    return x < ART_X + EDGE ? H_EDGE_PREV : x < ART_X + ART - EDGE ? H_TAP : H_EDGE_NEXT;
+  return x >= TEXT_X && y >= ART_Y && y < BTN_Y - 4 ? H_TEXT : H_NONE;
+}
+
+// ジャケットをたたいた所。すぐ前にたたいた所の近くなら、境目をまたいでも前と同じ所にする
+Hit coverHit(Hit h, int x) {
+  if (h < H_TAP || h > H_EDGE_NEXT) return h;
+  return coverTap != H_NONE && millis() - coverTapAt < 500 && abs(x - coverTapX) < 16 ? coverTap : h;
+}
+void rememberTap(Hit h, int x) {
+  coverTap = h;
+  coverTapX = x;
+  coverTapAt = millis();
 }
 
 void flash(int icon) {
@@ -2220,6 +2248,21 @@ void quickSwipe(int dx, int dy, const volumio::Now& n) {
   doTransport(dx < 0 ? H_NEXT : H_PREV, n);
 }
 
+// ジャケットの端をたたく：前の曲・次の曲。2回目を待たずにすぐ送るので、続けてたたくとその数だけ進む
+void skipByEdge(Hit h, const volumio::Now& n) {
+  if (!n.reachable) {
+    buzz(140);
+    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    return;
+  }
+  bool next = h == H_EDGE_NEXT;
+  if (cover.phase == Cover::Still) {       // 前の曲送りでジャケットが動いている間は、動きはそのままで曲だけ送る
+    startCover(next ? 1 : -1, 0, n);
+    commitCover(n);
+  }
+  doTransport(next ? H_NEXT : H_PREV, n);
+}
+
 void readInput(const volumio::Now& n) {
   const auto& touch = M5.Touch.getDetail();
   if (touch.wasPressed()) {
@@ -2279,7 +2322,8 @@ void readInput(const volumio::Now& n) {
 
   // 画面に触れる
   //   ボタンと細い帯の絵：押した所を光らせ、離したときに同じ所の上なら動かす
-  //   曲名の所：たたくと次に流れる曲。ジャケット：1回たたくと再生／一時停止（2回目が来ないのを 0.3 秒待つ）、
+  //   曲名の所：たたくと次に流れる曲。ジャケットの端：前の曲・次の曲（待たずにすぐ）。
+  //   ジャケットの真ん中：1回たたくと再生／一時停止（2回目が来ないのを 0.3 秒待つ）、
   //   離してから 0.3 秒以内にもう一度押すと、その場でいいね
   const auto& t = M5.Touch.getDetail();
   // 描いている間だけ触れていた短いタップ（M5Unified からは見えなかったもの）を、たたいたことにする
@@ -2301,14 +2345,17 @@ void readInput(const volumio::Now& n) {
       else volumio::next();
       return;
     }
-    Hit h = hitAt(qx, qy);
+    Hit h = coverHit(hitAt(qx, qy), qx);
     int dx = quick.lx - qx, dy = quick.ly - qy;
     if (max(abs(dx), abs(dy)) >= DRAG_PX) {  // 描いている間に素早くなぞった
       if (h < H_SEEK) quickSwipe(dx, dy, n);
       return;
     }
+    if (h >= H_TAP && h <= H_EDGE_NEXT) rememberTap(h, qx);
     if (h == H_TEXT) {
       openByTap(n);
+    } else if (h == H_EDGE_PREV || h == H_EDGE_NEXT) {
+      skipByEdge(h, n);
     } else if (h == H_TAP) {
       if (tapAt && millis() - tapAt < DOUBLE_MS) {
         tapAt = 0;
@@ -2323,7 +2370,7 @@ void readInput(const volumio::Now& n) {
   }
   if (t.wasPressed() && originY < H) {
     bool awake = wake();
-    pressed = awake ? hitAt(originX, originY) : H_NONE;
+    pressed = awake ? coverHit(hitAt(originX, originY), originX) : H_NONE;
     gestureOk = awake && pressed < H_SEEK && !coverMoving();   // バーの上は再生位置、下の帯は長押しに使うので、なぞる操作にしない
     pressAt = millis();
     if (pressed == H_TAP && tapAt && millis() - tapAt < DOUBLE_MS) {
@@ -2393,7 +2440,7 @@ void readInput(const volumio::Now& n) {
   }
 
   // 長押し：ジャケットや文字の所は次に流れる曲の一覧、ハートのボタンはいいねした曲からおまかせ
-  if ((pressed == H_TAP || pressed == H_TEXT || pressed == H_LIKE) && t.isPressed() && millis() - pressAt >= LONG_MS &&
+  if (pressed >= H_LIKE && pressed <= H_TEXT && t.isPressed() && millis() - pressAt >= LONG_MS &&
       abs(t.x - originX) < 16 && abs(t.y - originY) < 16) {
     Hit h = pressed;
     pressed = H_NONE;                      // 離したときには何もしない
@@ -2420,8 +2467,13 @@ void readInput(const volumio::Now& n) {
     Hit h = pressed;
     pressed = H_NONE;
     bool still = abs(t.x - originX) < 16 && abs(t.y - originY) < 16;
+    if (still && h >= H_TAP && h <= H_EDGE_NEXT) rememberTap(h, originX);
     if (h == H_TAP) {
       if (still) tapAt = millis();
+      return;
+    }
+    if (h == H_EDGE_PREV || h == H_EDGE_NEXT) {
+      if (still) skipByEdge(h, n);
       return;
     }
     if (h == H_TEXT) {
