@@ -79,6 +79,21 @@ bool drawThumb(const String& art, M5Canvas& dst, int x, int y, int size);
 enum class Words : uint8_t { Off, Wait, Time, Text, Inst, None, Fail };
 Words lyrics(int& n, uint32_t& version);        // version は中身が変わるたびに増える
 bool lyricAt(int i, float& at, String& text);   // i 行目（at は始まりの秒）。無ければ false
+// Glimpse に頼めること（/api/remote）。Glimpse がいない・古い版・ほかの Volumio を映しているときは here が false
+struct Remote {
+  bool known = false;          // 一度でも返事をもらって、here と dac が分かっている
+  bool here = false;
+  bool until = false;          // 今の曲が終わったら止まる
+  bool canUntil = false;       // 今の曲に「この曲で止める」を使える（長さの無いラジオなどは使えない）
+  bool dac = false;            // DAC のリモコンが登録してある
+  String dacName;
+  String sending;              // DAC に送っているボタン（up・down。送っていなければ空）
+};
+Remote remote();
+void stopAfterThis(bool on);           // この曲で止める・取り消す
+void volumeKey(int dir);               // DAC の音量を1回（1 上げる・-1 下げる）
+void volumeHold(int dir);              // 押したまま（離したら 0）。同じ値を何度渡してもよい
+void watchVolume(bool on);             // 音量の画面を開いている間は、送れたかをこまめに見る
 void setSlow(bool slow);       // 画面が消えている間は、様子を取る間隔をのばす
 
 }  // namespace volumio

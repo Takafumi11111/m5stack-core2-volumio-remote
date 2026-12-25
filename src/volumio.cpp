@@ -44,7 +44,7 @@ struct SpiRam : ArduinoJson::Allocator {
 };
 SpiRam psram;
 
-enum JobType : uint8_t { J_CMD, J_SHUFFLE, J_SHUFFLE_LIKED, J_UNDO, J_LIKE, J_POLL, J_QUEUE, J_ALBUMS, J_PLAY_ALBUM };
+enum JobType : uint8_t { J_CMD, J_SHUFFLE, J_SHUFFLE_LIKED, J_UNDO, J_LIKE, J_POLL, J_QUEUE, J_ALBUMS, J_PLAY_ALBUM, J_REMOTE, J_HOLD };
 struct Job {
   JobType type;
   char cmd[20];                         // play&N=番号 も入る長さ
@@ -125,6 +125,16 @@ bool lyricHost_ = false;               // Glimpse がいると分かっている
 uint32_t lyricRetryAt_ = 0;            // 次に聞きに行く時刻（0 なら曲が替わるまで聞かない）
 int lyricTries_ = 0;
 volatile bool lyricReset_ = false;    // 使う Volumio を替えたので、はじめから聞き直す
+
+// Glimpse に頼めること（錠をかけて読み書き）
+Remote remote_;
+String remoteUri_;                     // どの曲についての様子か
+uint32_t remoteAt_ = 0;                // 次に様子を聞く時刻
+uint32_t remoteDone_ = 0;              // 最後に見た「送り終わり」の番号
+bool remoteDoneSeen_ = false;
+volatile uint32_t remotePosts_ = 0;    // 頼んだ回数。聞いている間に頼んだら、その返事は古いので捨てる
+volatile bool volumeWatch_ = false;
+volatile int8_t holdWant_ = 0;         // 押したままの向き（0 離した）
 
 JsonDocument undo_(&psram);            // おまかせの前の並び {"list": [...], "index": n}
 bool undoValid_ = false;
@@ -402,6 +412,26 @@ bool postJson(const String& path, const String& body, uint32_t timeoutMs = 8000)
   int code = http.POST((uint8_t*)body.c_str(), body.length());
   http.end();
   return code >= 200 && code < 300;
+}
+
+// POST して、返事の JSON も読む
+bool postJsonUrl(const String& url, const String& body, JsonDocument& doc, uint32_t timeoutMs, uint32_t connectMs) {
+  WiFiClient client;
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setConnectTimeout(connectMs);
+  http.setTimeout(timeoutMs);
+  if (!http.begin(client, url)) return false;
+  http.addHeader("Content-Type", "application/json");
+  if (http.POST((uint8_t*)body.c_str(), body.length()) != 200) {
+    http.end();
+    return false;
+  }
+  SlowReader r(http.getStreamPtr(), timeoutMs);
+  r.limit = 8192;
+  DeserializationError err = deserializeJson(doc, r);
+  http.end();
+  return !err;
 }
 
 bool command(const String& query) {
@@ -1607,7 +1637,11 @@ void doQueue() {
   if (!ok) return;
   int pos = st["position"] | 0;
   JsonArray list = q["queue"].as<JsonArray>();
-  for (int i = pos + 1; !list.isNull() && i < (int)list.size() && queueN_ < kQueueMax; i++) {
+  // くり返しとシャッフルのときは、頭に戻って今の曲の前まで続ける（Glimpse の「残りの曲」と同じ並び）
+  int all_ = list.isNull() ? 0 : (int)list.size();
+  int more = (st["random"] | false) || (st["repeat"] | false) ? max(all_ - 1, 0) : max(all_ - 1 - pos, 0);
+  for (int k = 0; k < more && queueN_ < kQueueMax; k++) {
+    int i = (pos + 1 + k) % all_;
     JsonObject s = list[i];
     QItem& qi = queue_[queueN_++];
     const char* t = s["title"] | "";
@@ -1747,6 +1781,116 @@ void stepLyrics() {
   Serial.printf("[encore] 歌詞：%s、%d 行\n", kind.c_str(), lyricN_);
 }
 
+// ---------- この曲で止める・DAC の音量（Glimpse に頼む） ----------
+String remoteUrl() { return baseUrl() + ":" + kLyricsPort + "/api/remote"; }
+
+// 返事を写す。送れなかった音量のボタンがあれば知らせる
+void readRemote(JsonDocument& d) {
+  String key;
+  int how = 1;                               // 1 送れた・0 断られた・-1 そのボタンが無い
+  {
+    Lock l;
+    remote_.known = remote_.here = true;
+    remote_.until = d["until"] | false;
+    remote_.canUntil = d["canUntil"] | false;
+    remoteUri_ = normUri(d["uri"] | "");
+    JsonObject dac = d["dac"].as<JsonObject>();
+    remote_.dac = !dac.isNull();
+    remote_.dacName = String(dac["name"] | "");
+    remote_.sending = String(dac["on"] | "");
+    JsonObject done = dac["done"].as<JsonObject>();
+    uint32_t n = done["n"] | 0;
+    if (remoteDoneSeen_ && n != remoteDone_ && volumeWatch_) {
+      key = String(done["key"] | "");
+      JsonVariant ok = done["ok"];
+      how = ok.is<const char*>() ? -1 : ok.is<bool>() && !ok.as<bool>() ? 0 : 1;   // null は、届いたか分からないだけ
+    }
+    remoteDone_ = n;
+    remoteDoneSeen_ = true;
+  }
+  if (how == -1) {
+    if (i18n::en) toast("No \"" + key + "\" button yet", "Add it to the remote in the SwitchBot app");
+    else toast("「" + key + "」のボタンがありません", "SwitchBot のアプリで足すと使えます");
+  } else if (how == 0) {
+    toast(TR("送れませんでした", "Couldn't send"));
+  }
+}
+
+// 頼める相手がいない（錠をかけて呼ぶ）
+void noRemote() {
+  remote_ = Remote();
+  remote_.known = true;
+}
+
+// 様子を聞く。ふだんは5秒ごと、音量の画面を開いている間は1秒ごと、曲が替わったらすぐ
+void stepRemote() {
+  static String song;
+  if (slow_) return;
+  String uri;
+  {
+    Lock l;
+    if (!now_.reachable) return;
+    uri = now_.uri;
+    if (!lyricHost_) {                       // 相手がいるかは、歌詞のほうで確かめている
+      if (lyricRetryAt_) noRemote();
+      remoteDoneSeen_ = false;
+      remoteAt_ = 0;
+      return;
+    }
+  }
+  uint32_t t = millis();
+  bool fresh = uri != song;
+  if (!fresh && !volumeWatch_ && remoteAt_ && (int32_t)(t - remoteAt_) < 0) return;
+  song = uri;
+  uint32_t posts = remotePosts_;
+  JsonDocument d(&psram);
+  if (getJsonUrl(remoteUrl(), d, nullptr, 2000, 1500, 8192)) {
+    if (posts == remotePosts_) readRemote(d);
+    remoteAt_ = (millis() + 5000) | 1;
+    return;
+  }
+  bool closed = lastCode_ == 403 || lastCode_ == 404;   // 歌詞だけの版
+  if (closed) {
+    Lock l;
+    noRemote();
+  }
+  remoteAt_ = (millis() + (closed ? 300000 : 15000)) | 1;
+}
+
+// 1つ頼む。what は u1・u0（この曲で止める・取り消す）、k1・k-1（音量を1回）、h1・h-1・h0（押したまま・離した）
+void askRemote(const String& what) {
+  JsonDocument b;
+  String body;
+  int v = what.substring(1).toInt();
+  if (what[0] == 'u') {
+    b["a"] = "until";
+    b["v"] = v == 1;
+    Lock l;
+    b["uri"] = now_.uri;
+  } else {
+    b["a"] = what[0] == 'k' ? "key" : "hold";
+    b["v"] = v > 0 ? "up" : v < 0 ? "down" : "";
+  }
+  serializeJson(b, body);
+  remotePosts_ = remotePosts_ + 1;
+  JsonDocument d(&psram);
+  bool ok = postJsonUrl(remoteUrl(), body, d, 2500, 1500);
+  remotePosts_ = remotePosts_ + 1;
+  if (ok) {
+    readRemote(d);
+    return;
+  }
+  if (what[0] == 'u') {
+    Lock l;
+    remote_.until = !(v == 1);               // 先に変えた表示を戻す
+  }
+  static uint32_t told = 0;                  // 押したままのときに、何度も知らせない
+  if (what != "h0" && (!told || millis() - told > 4000)) {
+    told = millis();
+    toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+  }
+}
+
 // ---------- 作業のタスク ----------
 void worker(void*) {
   for (;;) {
@@ -1755,6 +1899,7 @@ void worker(void*) {
     if (xQueueReceive(jobs, &j, pdMS_TO_TICKS(wait)) != pdTRUE) {
       poll();
       stepLyrics();
+      stepRemote();
       continue;
     }
     if (!base_.length() && !resolve()) continue;
@@ -1792,7 +1937,10 @@ void worker(void*) {
         break;
     }
     poll();
-    if (!uxQueueMessagesWaiting(jobs)) stepLyrics();   // 頼まれごとが残っていれば、そちらを先に
+    if (!uxQueueMessagesWaiting(jobs)) {     // 頼まれごとが残っていれば、そちらを先に
+      stepLyrics();
+      stepRemote();
+    }
   }
 }
 
@@ -1804,16 +1952,28 @@ void post(JobType t, const char* cmd) {
 
 // 再生・一時停止・曲送りのタスク。届いたらすぐ送り、様子を取り直してもらう
 void cmdWorker(void*) {
+  int8_t held = 0;                           // 押したままと伝えてある向き
   for (;;) {
-    Job j;
-    if (xQueueReceive(cmds, &j, portMAX_DELAY) != pdTRUE) continue;
+    Job j{J_HOLD, {0}};
+    // 音量を押したままの間は 0.4 秒ごとに伝え直す（届かなくなれば、相手が 1.5 秒で止める）
+    if (xQueueReceive(cmds, &j, held ? pdMS_TO_TICKS(400) : portMAX_DELAY) != pdTRUE) j.type = J_HOLD;
+    if (j.type == J_HOLD) {
+      int8_t want = holdWant_;
+      if ((want || held) && baseUrl().length()) askRemote("h" + String((int)want));
+      held = want;
+      continue;
+    }
+    if (j.type == J_REMOTE) {
+      if (baseUrl().length()) askRemote(j.cmd);
+      continue;
+    }
     if (baseUrl().length()) command(String("cmd=") + j.cmd);
     post(J_POLL);
   }
 }
 
-void postCmd(const char* cmd) {
-  Job j{J_CMD, {0}};
+void postCmd(const char* cmd, JobType type = J_CMD) {
+  Job j{type, {0}};
   strncpy(j.cmd, cmd, sizeof(j.cmd) - 1);
   xQueueSend(cmds, &j, 0);
 }
@@ -2124,6 +2284,30 @@ bool lyricAt(int i, float& at, String& text) {
   text = String(lyricText_ + lyricLines_[i].ofs);
   return true;
 }
+Remote remote() {
+  Lock l;
+  Remote r = remote_;
+  bool same = remoteUri_ == normUri(now_.uri);   // 曲が替わった直後は、前の曲の様子が残っている
+  r.until = r.here && r.until && same;
+  r.canUntil = r.here && now_.title.length() && (same ? r.canUntil : now_.durationS > 0);
+  return r;
+}
+void stopAfterThis(bool on) {
+  {
+    Lock l;
+    remote_.until = on;                      // 返事を待たずに画面を変える
+    remoteUri_ = normUri(now_.uri);
+    remotePosts_ = remotePosts_ + 1;
+  }
+  postCmd(on ? "u1" : "u0", J_REMOTE);
+}
+void volumeKey(int dir) { postCmd(dir > 0 ? "k1" : "k-1", J_REMOTE); }
+void volumeHold(int dir) {
+  if (holdWant_ == dir) return;
+  holdWant_ = dir;
+  postCmd("", J_HOLD);
+}
+void watchVolume(bool on) { volumeWatch_ = on; }
 void setSlow(bool slow) { slow_ = slow; }
 
 }  // namespace volumio

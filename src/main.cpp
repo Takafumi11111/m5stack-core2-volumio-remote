@@ -44,6 +44,11 @@ constexpr int TEXT_X = ART_X + ART + M, TEXT_W = W - M - TEXT_X;   // 164〜308
 // 画面のボタン（おまかせ・いいね）。文字の列（164〜308）に、左・間・右の空きを同じ 24 にして並べる。下はジャケットの下にそろえる
 constexpr int BTN = 36, BTN_Y = ART_Y + ART - BTN, BTN_GAP = (TEXT_W - 2 * BTN) / 3;
 constexpr int BTN_X[2] = {TEXT_X + BTN_GAP, TEXT_X + 2 * BTN_GAP + BTN};   // 188・248
+// DAC の音量も動かせるときは、3つ目（スピーカー）を足して、空きを同じ 9 にする：173・218・263
+constexpr int BTN3_GAP = (TEXT_W - 3 * BTN) / 4;
+bool volumeBtn = false;
+int btnCount() { return volumeBtn ? 3 : 2; }
+int btnX(int i) { return volumeBtn ? TEXT_X + BTN3_GAP + i * (BTN + BTN3_GAP) : BTN_X[i]; }
 constexpr int BAR_Y = 176, TIME_Y = 186, RULE_Y = 210, ICON_Y = 225;
 constexpr int ICON_X[3] = {53, 160, 267};                          // 赤い点の真上（画面の3等分の中央）
 
@@ -97,7 +102,7 @@ uint32_t vibeUntil = 0;
 // LED と電池
 uint32_t sweepUntil = 0;
 // 画面のどこをさわったか
-enum Hit { H_NONE, H_SHUFFLE, H_LIKE, H_TAP, H_EDGE_PREV, H_EDGE_NEXT, H_TEXT, H_ALBUMS, H_SEEK, H_PREV, H_TOGGLE, H_NEXT };
+enum Hit { H_NONE, H_SHUFFLE, H_LIKE, H_TAP, H_EDGE_PREV, H_EDGE_NEXT, H_TEXT, H_ALBUMS, H_VOLUME, H_SEEK, H_PREV, H_TOGGLE, H_NEXT };
 int seekPreview = -1;    // 再生位置をなぞっている間の秒（-1 はなぞっていない）
 // 前の曲・次の曲の長押しで、再生位置を戻す・進める（押している間は seekPreview を動かし、離したらそこへ飛ぶ）
 int scrubDir = 0;        // -1 戻す・1 進める・0 していない
@@ -226,7 +231,7 @@ uint8_t lyricHints = 0;               // 「▲ 歌詞」を出した回数（�
 bool hintLyrics = false;              // 今出しているのは「▲ 歌詞」
 
 // 次に流れる曲の一覧
-enum class View { Player, Queue, Lyrics, Settings };
+enum class View { Player, Queue, Lyrics, Volume, Settings };
 View view = View::Player;
 uint32_t queueTouchedAt = 0;          // 一覧を最後にさわった時刻
 int queuePressed = -1;                // 一覧で押している行（0〜）、帯の絵は Q_STRIP〜
@@ -235,6 +240,8 @@ constexpr int Q_BOTTOM = Q_Y + Q_ROW * Q_ROWS;
 // さわった所の番号：行とアルバムは 0〜。ほかは、アルバムが何百枚あっても重ならない大きな番号にする
 constexpr int Q_PICK = 9000;           // 次の曲が無いときのボタン（9000 おまかせで流す・9001 アルバムを選ぶ）
 constexpr int Q_PICK_Y = 112, Q_PICK_W = (W - 3 * M) / 2;
+constexpr int Q_STOP = 9010;           // 「この曲で止める」の行（次の曲のいちばん上）
+bool qStop = false;                    // その行を出している
 constexpr int Q_STRIP = 9100;          // 一覧の下の帯の絵（9100〜9102）
 volumio::QItem* qItems = nullptr;     // 画面の側の写し（一覧が新しくなったときだけ写し直す）
 int qCount = 0;
@@ -546,6 +553,13 @@ void iconBattery(int x, int y, int level, bool low, uint16_t c) {
   canvas.fillRect(x + 2, y + 2, w, 7, low ? rgb(255, 90, 95) : c);
 }
 
+void iconSpeaker(int cx, int cy, uint16_t c) {   // 左右とも cx から 9 まで
+  canvas.fillRect(cx - 9, cy - 3, 5, 7, c);
+  canvas.fillTriangle(cx - 8, cy, cx, cy - 8, cx, cy + 8, c);
+  canvas.fillArc(cx, cy, 5, 4, 315, 45, c);
+  canvas.fillArc(cx, cy, 9, 8, 315, 45, c);
+}
+
 void iconPrev(int cx, int cy, uint16_t c) {
   canvas.fillTriangle(cx - 1, cy - 7, cx - 1, cy + 7, cx - 9, cy, c);
   canvas.fillTriangle(cx + 7, cy - 7, cx + 7, cy + 7, cx - 1, cy, c);
@@ -735,6 +749,8 @@ void knowLyricHint() {                // 上になぞって歌詞を開けたら
   prefs.putUChar("hintL", lyricHints);
 }
 
+Hit btnHit(int i) { return i == 0 ? H_SHUFFLE : i == 1 ? H_LIKE : H_VOLUME; }
+
 void drawPlayer(const volumio::Now& n) {
   marqueeActive = false;
   for (int y = 0; y < H; y++) canvas.drawFastHLine(0, y, W, bg[y]);
@@ -770,15 +786,18 @@ void drawPlayer(const volumio::Now& n) {
   } else {
     int y = ART_Y + (BTN_Y - 4 - ART_Y - 72) / 2;
     drawLine(n.title, &fonts::lgfxJapanGothicP_20, C_WHITE, y, 24, 20);
-    drawLine(n.artist, &fonts::lgfxJapanGothicP_16, C_ARTIST, y + 30, 20, 16);
+    bool until = volumio::remote().until;   // 「この曲で止める」の間は、アーティストの所に出す（Glimpse と同じ）
+    drawLine(until ? String(TR("この曲で停止", "Stops after this")) : n.artist, &fonts::lgfxJapanGothicP_16, until ? C_WHITE : C_ARTIST,
+             y + 30, 20, 16);
     drawLine(n.album, &fonts::lgfxJapanGothicP_16, C_ALBUM, y + 52, 20, 16);
 
-    // 画面のボタン：おまかせ（直後の6秒は「元に戻す」）・いいね
-    for (int i = 0; i < 2; i++) {
-      int cx = BTN_X[i] + BTN / 2, cy = BTN_Y + BTN / 2;
-      canvas.fillCircle(cx, cy, BTN / 2, lighten(bg[cy], pressed == H_SHUFFLE + i ? 0.32f : 0.14f));
+    // 画面のボタン：おまかせ（直後の6秒は「元に戻す」）・いいね・音量（動かせるときだけ）
+    for (int i = 0; i < btnCount(); i++) {
+      int cx = btnX(i) + BTN / 2, cy = BTN_Y + BTN / 2;
+      canvas.fillCircle(cx, cy, BTN / 2, lighten(bg[cy], pressed == btnHit(i) ? 0.32f : 0.14f));
     }
-    int sx = BTN_X[0] + BTN / 2, hx = BTN_X[1] + BTN / 2, by = BTN_Y + BTN / 2;
+    int sx = btnX(0) + BTN / 2, hx = btnX(1) + BTN / 2, by = BTN_Y + BTN / 2;
+    if (volumeBtn) iconSpeaker(btnX(2) + BTN / 2, by, C_WHITE);
     if (volumio::busy()) iconBusy(sx, by, C_WHITE);
     else if (millis() < volumio::undoUntil()) iconUndo(sx, by, C_WHITE);
     else iconShuffle(sx, by, C_WHITE);
@@ -881,9 +900,11 @@ bool rowAt(int i, String& title, String& artist, String& art) {
   return true;
 }
 
+int headRows() { return qTab == QTab::Next && qStop && rowCount() ? 1 : 0; }   // 曲の上に置く行（「この曲で止める」）
+
 int contentHeight() {
   int n = rowCount();
-  if (qTab == QTab::Next) return n * Q_ROW;
+  if (qTab == QTab::Next) return (n + headRows()) * Q_ROW;
   return n ? A_PAD + (n + A_COLS - 1) / A_COLS * A_ROW : 0;
 }
 float maxScroll() { return max(0, contentHeight() - (Q_BOTTOM - Q_Y)); }
@@ -1033,6 +1054,8 @@ void drawQueue(const volumio::Now& n) {
   bool showing = qReady && !qFailed && qListPos == n.position;
   if (showing != qShowing && qTab == QTab::Next) qScroll = 0;
   qShowing = showing;
+  volumio::Remote rem = volumio::remote();
+  qStop = rem.canUntil;
   // 離したあとの勢いで送り続ける（弱まって止まるか、端に着いたら止める）
   if (qVel != 0 && !qDragging) {
     uint32_t now = millis();
@@ -1060,7 +1083,7 @@ void drawQueue(const volumio::Now& n) {
 
   // 見出し：左半分「次の曲」、右半分「アルバム」。名前 16 のあとに数 12。今のほうは白で、下に細い線（左右 12 空ける）
   int count = rowCount();
-  const char* names[2] = {TR("次の曲", "Up next"), TR("アルバム", "Albums")};
+  const char* names[2] = {n.random ? TR("残りの曲", "Remaining") : TR("次の曲", "Up next"), TR("アルバム", "Albums")};
   int counts[2] = {qShowing ? qCount : 0, aCount};
   for (int k = 0; k < 2; k++) {
     bool on = (int)qTab == k;
@@ -1118,12 +1141,35 @@ void drawQueue(const volumio::Now& n) {
   int nArts = 0;
   canvas.setClipRect(0, Q_Y, W, Q_BOTTOM - Q_Y);
   if (qTab == QTab::Next) {
-    int first = max(0, (int)qScroll / Q_ROW);
+    int head = headRows(), first = max(0, (int)qScroll / Q_ROW - head);
+    if (head) {                               // この曲で止める：選ぶと白くなり、鳴らない曲を薄くする（Glimpse と同じ）
+      int y = Q_Y - (int)qScroll, cx = M + Q_THUMB / 2, cy = y + (Q_ROW - 1) / 2;
+      bool down = queuePressed == Q_STOP && !qDragging;
+      uint16_t ink = rem.until ? rgb(23, 23, 26) : C_WHITE;
+      if (rem.until) canvas.fillRect(0, y, W, Q_ROW - 1, down ? rgb(190, 190, 196) : rgb(245, 245, 247));
+      else if (down) canvas.fillRect(0, y, W, Q_ROW, lighten(bg[constrain(y + Q_ROW / 2, 0, H - 1)], 0.16f));
+      if (!rem.until) canvas.drawFastHLine(M, y + Q_ROW - 1, W - 2 * M, C_TRACK);
+      if (rem.until) {
+        canvas.drawWideLine(cx - 7, cy, cx - 2, cy + 5, 1, ink);
+        canvas.drawWideLine(cx - 2, cy + 5, cx + 7, cy - 5, 1, ink);
+      } else {
+        canvas.fillRoundRect(cx - 6, cy - 6, 13, 13, 2, ink);
+      }
+      canvas.setTextDatum(top_left);
+      canvas.setFont(&fonts::lgfxJapanGothicP_16);
+      canvas.setTextColor(ink);
+      canvas.drawString(rem.until ? TR("この曲で停止", "Stops after this song") : TR("この曲で止める", "Stop after this song"), Q_TEXT_X, y + (rem.until ? 5 : 13));
+      if (rem.until) {
+        canvas.setFont(&fonts::lgfxJapanGothicP_12);
+        canvas.setTextColor(rgb(85, 85, 92));
+        canvas.drawString(TR("押すと取り消す", "Tap to cancel"), Q_TEXT_X, y + 25);
+      }
+    }
     for (int i = first; i < count && i <= first + Q_ROWS + 1; i++) {
       String title, artist, art;
       if (!rowAt(i, title, artist, art)) continue;
       if (nArts < kWant) arts[nArts++] = art;
-      int y = Q_Y + i * Q_ROW - (int)qScroll;
+      int y = Q_Y + (i + head) * Q_ROW - (int)qScroll;
       if (y >= Q_BOTTOM) continue;            // その先の行は、ジャケットを先に読んでもらうだけ
       if (queuePressed == i && !qDragging) canvas.fillRect(0, y, W, Q_ROW, lighten(bg[constrain(y + Q_ROW / 2, 0, H - 1)], 0.16f));
       canvas.drawFastHLine(M, y + Q_ROW - 1, W - 2 * M, C_TRACK);
@@ -1131,7 +1177,7 @@ void drawQueue(const volumio::Now& n) {
       if (!volumio::drawThumb(art, canvas, M, ty, Q_THUMB)) canvas.fillRect(M, ty, Q_THUMB, Q_THUMB, C_TRACK);
       canvas.setTextDatum(top_left);
       canvas.setFont(&fonts::lgfxJapanGothicP_16);
-      canvas.setTextColor(C_WHITE);
+      canvas.setTextColor(rem.until ? C_ALBUM : C_WHITE);
       int top = max(Q_Y, y), bottom = min(Q_BOTTOM, y + Q_ROW), tw = W - M - Q_TEXT_X - 4;
       // 曲名は入りきらなければ輪のように流す（アーティストは切る）
       drawMarquee(title.length() ? title : String(TR("（名前なし）", "(untitled)")), Q_TEXT_X, y + 5, tw, false, top, bottom - top);
@@ -1302,7 +1348,7 @@ void readSlideInput() {
   if (closing ? !slide.to : slide.to) {
     buzz(30);
     if (slide.kind == Slide::Sheet) knowHint();
-    if (slide.kind == Slide::Lyrics) knowLyricHint();
+    if (slide.kind == Slide::Lyrics && view == View::Lyrics) knowLyricHint();
   }
 }
 
@@ -1746,6 +1792,136 @@ void coastLyrics() {
   lDirty = true;
 }
 
+// ---------- 音量（DAC のリモコン） ----------
+// 画面のスピーカーのボタンで、歌詞と同じく下から上がってくる。左の − と右の ＋ を、押すと1回、押したままで離すまで続ける。
+// 今の音量は出さない（DAC に聞く方法が無く、覚えだけで出すと、ずれたときに嘘になるため。Glimpse と同じ）
+constexpr int V_R = 46, V_Y = 112, V_X[2] = {78, W - 78};
+constexpr uint32_t V_HOLD_MS = 400;
+int volPress = 0;                      // 押しているボタン（-1 下げる・1 上げる）
+bool volHeld = false;                  // 押したままになった
+uint32_t volLitUntil = 0;              // 押したと分かるよう、短く白くしておく
+int volLit = 0;
+
+void drawVolume(const volumio::Now& n) {
+  marqueeActive = false;
+  volumio::Remote r = volumio::remote();
+  for (int y = 0; y < H; y++) canvas.drawFastHLine(0, y, W, bg[y]);
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  canvas.setTextColor(C_ARTIST);
+  String name = fitText(r.dacName, W - 2 * M);
+  drawText(name, (W - textW(name)) / 2, 18);
+  int lit = volPress ? volPress : millis() < volLitUntil ? volLit : r.sending == "up" ? 1 : r.sending == "down" ? -1 : 0;
+  for (int k = 0; k < 2; k++) {
+    bool on = lit == (k ? 1 : -1);
+    uint16_t ink = on ? rgb(23, 23, 26) : C_WHITE;
+    canvas.fillSmoothCircle(V_X[k], V_Y, V_R, on ? rgb(245, 245, 247) : lighten(bg[V_Y], 0.14f));
+    canvas.fillRect(V_X[k] - 14, V_Y - 2, 29, 5, ink);
+    if (k) canvas.fillRect(V_X[k] - 2, V_Y - 14, 5, 29, ink);
+  }
+  iconSpeaker(W / 2, V_Y - 12, C_WHITE);
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  canvas.setTextColor(C_WHITE);
+  canvas.setTextDatum(middle_center);
+  canvas.drawString(TR("音量", "Volume"), W / 2, V_Y + 14);
+  drawStrip(n);
+  drawToast();
+}
+
+void volumeOpen(const volumio::Now& n) {
+  bool kept = keepFrame();
+  view = View::Volume;
+  queuePressed = -1;
+  volPress = 0;
+  volumio::watchVolume(true);
+  if (!kept) return;
+  drawVolume(n);
+  slide.over = &canvas;
+  slide.under = &spare;
+  slide.speed.start(0, 0, 0);
+  startSlide(Slide::Lyrics, 0, H, false);
+}
+
+int volumeHit(int x, int y) {               // 押せる所は、まわり 10 広い
+  for (int k = 0; k < 2; k++) {
+    int dx = x - V_X[k], dy = y - V_Y;
+    if (dx * dx + dy * dy <= (V_R + 10) * (V_R + 10)) return k ? 1 : -1;
+  }
+  return 0;
+}
+
+void volumeTap(int dir) {
+  buzz(30);
+  volumio::volumeKey(dir);
+  volLit = dir;
+  volLitUntil = millis() + 250;
+}
+
+void readVolumeInput(const volumio::Now& n) {
+  bool a = dotClicked(M5.BtnA), b = dotClicked(M5.BtnB), c = dotClicked(M5.BtnC);
+  const auto& t = M5.Touch.getDetail();
+  auto act = [&](int k) {                  // 戻る・再生／一時停止・次の曲（一覧と同じ）
+    if (k && !n.reachable) {
+      buzz(140);
+      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      return;
+    }
+    buzz(40);
+    if (k == 0) lyricsClose(n, false);
+    if (k == 1) volumio::togglePlay();
+    if (k == 2) volumio::next();
+  };
+  if (a || b || c) {
+    if (wake()) act(a ? 0 : b ? 1 : 2);
+    return;
+  }
+  if (quickOnly(t)) {                        // 描いている間に触れて離した
+    int x = quick.x, y = quick.y, dx = quick.lx - x, dy = quick.ly - y;
+    quick.seen = false;
+    if (!wake()) return;
+    if (max(abs(dx), abs(dy)) < DRAG_PX) {
+      if (y >= RULE_Y) act(constrain(x * 3 / W, 0, 2));
+      else if (volumeHit(x, y)) volumeTap(volumeHit(x, y));
+    } else if (y < RULE_Y && dy > abs(dx)) {
+      lyricsClose(n, false);
+    }
+    return;
+  }
+  if (t.wasPressed()) {
+    bool awake = originY >= H || wake();
+    gestureOk = awake && originY < RULE_Y;
+    queuePressed = awake && originY < H && originY >= RULE_Y ? Q_STRIP + constrain(originX * 3 / W, 0, 2) : -1;
+    volPress = gestureOk ? volumeHit(originX, originY) : 0;
+    volHeld = false;
+    pressAt = millis();
+  }
+  int dx = t.x - originX, dy = t.y - originY;
+  if (t.isPressed()) {
+    lastInput = millis();                    // 押したままの間に暗くならないように
+    if (gestureOk && !volHeld && max(abs(dx), abs(dy)) >= (volPress ? 16 : DRAG_PX)) {   // ボタンの上では、指のわずかなずれを許す
+      gestureOk = false;
+      volPress = 0;
+      if (dy > abs(dx)) {
+        lyricsClose(n, true);
+        return;
+      }
+    }
+    if (volPress && !volHeld && millis() - pressAt >= V_HOLD_MS) {
+      volHeld = true;
+      buzz(30);
+      volumio::volumeHold(volPress);
+    }
+  }
+  if (t.wasReleased()) {
+    if (volPress && !volHeld) volumeTap(volPress);
+    else if (gestureOk && !volHeld && !volPress && sweptUnseen(DRAG_PX) && quick.ly - originY > abs(quick.lx - originX)) lyricsClose(n, false);
+    else if (queuePressed >= Q_STRIP && t.y >= RULE_Y && constrain(t.x * 3 / W, 0, 2) == queuePressed - Q_STRIP) act(queuePressed - Q_STRIP);
+    queuePressed = -1;
+    gestureOk = false;
+    volPress = 0;
+    volHeld = false;
+  }
+}
+
 // ---------- 左右になぞる曲送り ----------
 bool coverMoving() { return cover.phase != Cover::Still && cover.phase != Cover::Wait; }
 
@@ -1854,8 +2030,8 @@ void doShuffle() {
 Hit hitAt(int x, int y) {
   if (noSong && x >= TEXT_X - 4 && y >= PICK_Y[0] - 4 && y < BTN_Y + BTN + 4)
     return y < PICK_Y[1] - 4 ? H_SHUFFLE : H_ALBUMS;
-  for (int i = 0; i < 2 && !noSong; i++)   // 画面のボタン（押せる所はまわり 4 広い）
-    if (x >= BTN_X[i] - 4 && x < BTN_X[i] + BTN + 4 && y >= BTN_Y - 4 && y < BTN_Y + BTN + 4) return Hit(H_SHUFFLE + i);
+  for (int i = 0; i < btnCount() && !noSong; i++)   // 画面のボタン（押せる所はまわり 4 広い）
+    if (x >= btnX(i) - 4 && x < btnX(i) + BTN + 4 && y >= BTN_Y - 4 && y < BTN_Y + BTN + 4) return btnHit(i);
   if (y >= RULE_Y) return x < W / 3 ? H_PREV : x < W * 2 / 3 ? H_TOGGLE : H_NEXT;   // 下の細い帯の絵
   if (y >= BTN_Y + BTN + 4) return H_SEEK;  // 再生位置のバーと時間の所（168〜210）
   if (x < TEXT_X && y >= ART_Y && y < ART_Y + ART)
@@ -1895,8 +2071,8 @@ int queueHit(int x, int y) {
   if (qTab == QTab::Next) {
     if (qShowing && !qFailed && !qCount)     // 次の曲が無いとき：2つのボタン（まわり 4 広い）
       return y >= Q_PICK_Y - 4 && y < Q_PICK_Y + PICK_H + 4 ? (x < W / 2 ? Q_PICK : Q_PICK + 1) : -1;
-    int i = (y - Q_Y + (int)qScroll) / Q_ROW;
-    return i < rowCount() ? i : -1;
+    int i = (y - Q_Y + (int)qScroll) / Q_ROW - headRows();
+    return i < 0 ? Q_STOP : i < rowCount() ? i : -1;
   }
   // アルバム：ジャケットと名前のまわり 8（間の空きの半分）までを、そのアルバムの押せる所にする
   int cy = y - Q_Y - A_PAD + (int)qScroll, cx = x - M + A_GAP / 2;
@@ -1923,6 +2099,10 @@ void queueTap(int h, const volumio::Now& n) {
   if (h == Q_PICK) {
     if (!volumio::busy()) doShuffle();
     slideClose(n);
+    return;
+  }
+  if (h == Q_STOP) {                      // 押しても一覧は閉じない（変わったのが見えるように）
+    volumio::stopAfterThis(!volumio::remote().until);
     return;
   }
   if (h == Q_PICK + 1) {
@@ -2666,6 +2846,9 @@ void runHit(Hit h, const volumio::Now& n) {
   } else if (h == H_LIKE) {
     buzz();
     volumio::toggleLike();
+  } else if (h == H_VOLUME) {
+    buzz(40);
+    volumeOpen(n);
   } else if (h == H_ALBUMS) {
     buzz(40);
     slideOpen(n, false);                   // 曲が無いときは、アルバムから開く
@@ -2806,6 +2989,10 @@ void readInput(const volumio::Now& n) {
     readLyricsInput(n);
     return;
   }
+  if (view == View::Volume) {
+    readVolumeInput(n);
+    return;
+  }
   if (view == View::Settings) {
     readSettingsInput();
     return;
@@ -2866,7 +3053,7 @@ void readInput(const volumio::Now& n) {
     Hit h = coverHit(hitAt(qx, qy), qx);
     int dx = quick.lx - qx, dy = quick.ly - qy;
     if (max(abs(dx), abs(dy)) >= DRAG_PX) {  // 描いている間に素早くなぞった
-      if (h < H_SEEK) quickSwipe(dx, dy, n);
+      if (h < H_SEEK || (h == H_SEEK && -dy > abs(dx))) quickSwipe(dx, dy, n);
       return;
     }
     if (h >= H_TAP && h <= H_EDGE_NEXT) rememberTap(h, qx);
@@ -2889,7 +3076,7 @@ void readInput(const volumio::Now& n) {
   if (t.wasPressed() && originY < H) {
     bool awake = wake();
     pressed = awake ? coverHit(hitAt(originX, originY), originX) : H_NONE;
-    gestureOk = awake && pressed < H_SEEK && !coverMoving();   // バーの上は再生位置、下の帯は長押しに使うので、なぞる操作にしない
+    gestureOk = awake && pressed <= H_SEEK && !coverMoving();   // 下の帯は長押しに使うので、なぞる操作にしない
     pressAt = millis();
     if (pressed == H_TAP && tapAt && millis() - tapAt < DOUBLE_MS) {
       tapAt = 0;
@@ -2902,9 +3089,11 @@ void readInput(const volumio::Now& n) {
     int dx = t.x - originX, dy = t.y - originY;
     if (max(abs(dx), abs(dy)) >= DRAG_PX) {
       gestureOk = false;
-      pressed = H_NONE;
-      bool side = abs(dx) > abs(dy);
-      if (!n.reachable && (side || dy > 0)) {
+      bool side = abs(dx) > abs(dy), bar = pressed == H_SEEK;
+      if (!(bar && side)) pressed = H_NONE;
+      if (bar && (side || dy > 0)) {
+        // バーの上：横は再生位置、上は歌詞。下は、すぐ下の赤い点へ向かう指なので何もしない
+      } else if (!n.reachable && (side || dy > 0)) {
         buzz(140);
         showToast(TR("Volumio に届きません", "Can't reach Volumio"));
       } else if (side) {
@@ -2935,6 +3124,17 @@ void readInput(const volumio::Now& n) {
     }
     return;
   }
+  if (t.wasReleased() && gestureOk && pressed != H_NONE && sweptUnseen(DRAG_PX)) {
+    int dx = quick.lx - originX, dy = quick.ly - originY;
+    bool bar = pressed == H_SEEK;
+    gestureOk = false;
+    if (!bar || abs(dy) >= abs(dx)) {
+      pressed = H_NONE;
+      seekPreview = -1;
+      if (!bar || dy < 0) quickSwipe(dx, dy, n);
+      return;
+    }
+  }
   // 再生位置：なぞっている間は指の所を出し、離したらそこへ飛ぶ
   if (pressed == H_SEEK && n.durationS) {
     if (t.isPressed()) {
@@ -2954,6 +3154,8 @@ void readInput(const volumio::Now& n) {
     seekPreview = -1;
   }
   // 画面の帯の前の曲・次の曲の絵を長押ししたときも、同じく戻す・進める
+  if ((pressed == H_PREV || pressed == H_NEXT) && t.isPressed() && max(abs(t.x - originX), abs(t.y - originY)) >= 16)
+    pressed = H_NONE;                      // なぞった（下の帯からは、なぞる操作にも長押しにもしない）
   if ((pressed == H_PREV || pressed == H_NEXT) && t.isPressed() && millis() - pressAt >= LONG_MS) {
     int dir = pressed == H_PREV ? -1 : 1;
     pressed = H_NONE;                      // 離したときに曲送りをしない
@@ -2977,12 +3179,6 @@ void readInput(const volumio::Now& n) {
       volumio::shuffleLiked();
       showToast(TR("いいねした曲から選んでいます", "Picking from liked songs"), "", 4000);
     }
-  }
-  if (t.wasReleased() && gestureOk && pressed != H_NONE && sweptUnseen(DRAG_PX)) {
-    gestureOk = false;
-    pressed = H_NONE;
-    quickSwipe(quick.lx - originX, quick.ly - originY, n);
-    return;
   }
   if (t.wasReleased() && pressed != H_NONE) {
     Hit h = pressed;
@@ -3077,6 +3273,7 @@ void setup() {
   i18n::en = prefs.isKey("lang") && prefs.getUChar("lang") == 1;
   hintCount = prefs.isKey("hint") ? prefs.getUChar("hint") : 0;
   lyricHints = prefs.isKey("hintL") ? prefs.getUChar("hintL") : 0;
+  volumeBtn = prefs.isKey("vol") && prefs.getUChar("vol") == 1;
   ledsOn = !prefs.isKey("led") || prefs.getUChar("led") == 1;
   if (ledsOn) {
     leds.begin();
@@ -3134,6 +3331,16 @@ void loop() {
   readInput(n);
   quick.seen = false;                      // のぞいた結果は、この M5.update() の分だけ使う
   if (view == View::Settings) settingsStep();
+  // 押したままの音量は、離した・画面が替わった・届かなくなった、のどれでも必ず止める
+  if (view != View::Volume || !volHeld || !M5.Touch.getDetail().isPressed() || !n.reachable) volumio::volumeHold(0);
+  if (view != View::Volume) volumio::watchVolume(false);
+  {
+    volumio::Remote r = volumio::remote();
+    if (r.known && r.dac != volumeBtn && pressed == H_NONE) {   // 次に電源を入れたとき、ボタンの場所が途中で動かないように覚える
+      volumeBtn = r.dac;
+      prefs.putUChar("vol", volumeBtn);
+    }
+  }
   // 操作の中で millis() で時刻を記録する（一覧を開いた時刻・最後に触った時刻）ので、ここで今の時刻を取り直す。
   // 古い t のままだと「t - その時刻」が負になり、符号なしでとても大きな数になって、開いた一覧がすぐ閉じたり、
   // 触った直後に画面が暗くなったりする
@@ -3205,7 +3412,7 @@ void loop() {
   // 画面（動きがある間は 25 こま／秒、止まっているときは 2 こま／秒）
   static uint32_t frameAt = 0;
   bool moving = t < toastUntil || volumio::busy() || !n.reachable || marqueeActive || pressed != H_NONE || scrubDir || t < flashUntil ||
-                view == View::Queue || view == View::Settings;
+                view == View::Queue || view == View::Volume || view == View::Settings;
   bool scrolling = view == View::Queue && (qDragging || qPulled || qVel != 0);
   // 曲名が流れているだけのときは 20 こま／秒で十分（1 こまに 2 点ほど進む）。描く回数を減らして電池と動きの余裕を作る
   bool onlyText = view == View::Player && marqueeActive && t >= toastUntil && !volumio::busy() && n.reachable &&
@@ -3240,6 +3447,7 @@ void loop() {
     if (view == View::Settings) drawSettings();
     else if (n.reachable && view == View::Queue) drawQueue(n);
     else if (n.reachable && view == View::Lyrics) drawLyrics(n);
+    else if (n.reachable && view == View::Volume) drawVolume(n);
     else if (n.reachable) drawPlayer(n);
     else
       drawFull(false, TR("Volumio を探しています", "Looking for Volumio"), TR("Core2 と同じ Wi-Fi につながった", "It needs to be on the same"),
