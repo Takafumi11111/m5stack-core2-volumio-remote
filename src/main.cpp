@@ -202,7 +202,7 @@ constexpr int COVER_GAP = 12;         // となりのジャケットとの間
 // ジャケットをたたく所：左から 56・52・56 点（約 7 mm ずつ）で、前の曲・再生／一時停止・次の曲。
 // 指で押すには小さめなので、端はジャケットの外の余白（12）まで押せるようにする
 bool noSong = false;                   // 曲が選ばれていない（文字の所に、流し始めるボタンを出している）
-constexpr int PICK_H = 44, PICK_Y[2] = {ART_Y + ART - 2 * PICK_H - 8, ART_Y + ART - PICK_H};   // そのボタン（下はジャケットの下にそろえる）
+constexpr int PICK_H = 44, PICK_Y[2] = {ART_Y + (ART - 8) / 2 - PICK_H, ART_Y + (ART + 8) / 2};   // そのボタン（ジャケットの上下の真ん中に）
 constexpr int EDGE = 44;              // ジャケットの中での端の幅
 constexpr uint32_t MARK_MS = 4000;    // 触ってから、端の印を出しておく時間
 
@@ -633,25 +633,16 @@ void drawToast() {
   }
 }
 
-// 全面の知らせ（Volumio を探している・Wi-Fi の設定）。全体を上下の真ん中に置く
-void drawFull(bool wifiIcon, const String& title, const String& l1, const String& l2) {
+// 全面の知らせ（Volumio を探している）。回る輪と言葉を、上下の真ん中に置く
+void drawFull(const String& title) {
   canvas.fillScreen(C_BG);
-  int top = (H - (32 + 16 + 24 + 8 + 22 + 22)) / 2;
-  if (wifiIcon) {
-    canvas.fillArc(W / 2, top + 32, 0, 24, 225, 315, C_WHITE);
-  } else {
-    int a = (millis() / 3) % 360;
-    canvas.fillArc(W / 2, top + 16, 16, 13, 0, 360, rgb(70, 70, 74));
-    canvas.fillArc(W / 2, top + 16, 16, 13, a, a + 90, C_WHITE);
-  }
+  int top = (H - (32 + 16 + 24)) / 2, a = (millis() / 3) % 360;
+  canvas.fillArc(W / 2, top + 16, 16, 13, 0, 360, rgb(70, 70, 74));
+  canvas.fillArc(W / 2, top + 16, 16, 13, a, a + 90, C_WHITE);
   canvas.setTextDatum(top_center);
   canvas.setFont(&fonts::lgfxJapanGothicP_20);
   canvas.setTextColor(C_WHITE);
   canvas.drawString(title, W / 2, top + 32 + 16 + 2);
-  canvas.setFont(&fonts::lgfxJapanGothicP_16);
-  canvas.setTextColor(rgb(190, 190, 194));
-  canvas.drawString(l1, W / 2, top + 32 + 16 + 24 + 8 + 3);
-  canvas.drawString(l2, W / 2, top + 32 + 16 + 24 + 8 + 22 + 3);
 }
 
 // ジャケットの外の印。dir は向き（-1 左・1 右）。押している間は白く
@@ -775,14 +766,10 @@ void drawPlayer(const volumio::Now& n) {
   }
   if (noSong) {
     // 曲が無いとき：ここからすぐ流し始められるように、ボタンを2つ
-    canvas.setFont(&fonts::lgfxJapanGothicP_12);
-    canvas.setTextColor(C_SMALL);
-    canvas.setTextDatum(middle_center);
-    canvas.drawString(TR("曲が選ばれていません", "No song selected"), TEXT_X + TEXT_W / 2, (ART_Y + PICK_Y[0]) / 2);
-    const char* mix = volumio::busy() ? TR("選んでいます", "Picking songs")
-                      : millis() < volumio::undoUntil() ? TR("元に戻す", "Undo") : TR("おまかせで流す", "Play a mix");
+    const char* mix = volumio::busy() ? TR("選曲中", "Picking")
+                      : millis() < volumio::undoUntil() ? TR("元に戻す", "Undo") : TR("おまかせ", "Shuffle");
     drawChoice(TEXT_X, PICK_Y[0], TEXT_W, PICK_H, mix, true, pressed == H_SHUFFLE);
-    drawChoice(TEXT_X, PICK_Y[1], TEXT_W, PICK_H, TR("アルバムを選ぶ", "Pick an album"), false, pressed == H_ALBUMS);
+    drawChoice(TEXT_X, PICK_Y[1], TEXT_W, PICK_H, TR("アルバム", "Albums"), false, pressed == H_ALBUMS);
   } else {
     int y = ART_Y + (BTN_Y - 4 - ART_Y - 72) / 2;
     drawLine(n.title, &fonts::lgfxJapanGothicP_20, C_WHITE, y, 24, 20);
@@ -1112,25 +1099,18 @@ void drawQueue(const volumio::Now& n) {
   bool failed = qTab == QTab::Next ? (qReady && qFailed) : aFailed;
   bool loading = qTab == QTab::Next ? !qShowing : aCount == 0 && !aFailed;
   if (failed) {
-    canvas.drawString(qTab == QTab::Next ? TR("一覧をもらえませんでした", "Couldn't load the queue")
-                                         : TR("アルバムをもらえませんでした", "Couldn't load albums"),
-                      W / 2, 104);
-    canvas.setFont(&fonts::lgfxJapanGothicP_12);
-    canvas.setTextColor(C_SMALL);
-    canvas.drawString(TR("開き直すと、もう一度もらいに行きます", "Close and open again to retry"), W / 2, 128);
+    canvas.drawString(TR("読み込めませんでした", "Couldn't load"), W / 2, (Q_Y + Q_BOTTOM) / 2);
   } else if (loading) {
     int a = (millis() / 3) % 360;
-    canvas.fillArc(W / 2, 100, 10, 8, a, a + 270, C_SMALL);
-    canvas.drawString(TR("読み込んでいます", "Loading"), W / 2, 132);
+    canvas.fillArc(W / 2, (Q_Y + Q_BOTTOM) / 2, 10, 8, a, a + 270, C_SMALL);
   } else if (!count) {
     if (qTab == QTab::Next) {
-      canvas.drawString(n.title.length() ? TR("次の曲は決まっていません", "Nothing queued after this")
-                                         : TR("曲が選ばれていません", "No song selected"), W / 2, 84);
-      drawChoice(M, Q_PICK_Y, Q_PICK_W, PICK_H, TR("おまかせで流す", "Play a mix"), true, queuePressed == Q_PICK);
-      drawChoice(W - M - Q_PICK_W, Q_PICK_Y, Q_PICK_W, PICK_H, TR("アルバムを選ぶ", "Pick an album"), false,
+      if (n.title.length()) canvas.drawString(TR("次の曲はありません", "Nothing up next"), W / 2, 84);
+      drawChoice(M, Q_PICK_Y, Q_PICK_W, PICK_H, TR("おまかせ", "Shuffle"), true, queuePressed == Q_PICK);
+      drawChoice(W - M - Q_PICK_W, Q_PICK_Y, Q_PICK_W, PICK_H, TR("アルバム", "Albums"), false,
                  queuePressed == Q_PICK + 1);
     } else {
-      canvas.drawString(TR("アルバムがありません", "No albums"), W / 2, 114);
+      canvas.drawString(TR("アルバムがありません", "No albums"), W / 2, (Q_Y + Q_BOTTOM) / 2);
     }
   }
 
@@ -1628,10 +1608,15 @@ void drawLyrics(const volumio::Now& n) {
       canvas.fillRoundRect(W - 5, 4 + (int)((track - bar) * constrain(lScroll / lyricMax(), 0.0f, 1.0f)), 3, bar, 1, C_SMALL);
     }
   } else {
-    const char* a = lKind == volumio::Words::Wait   ? TR("歌詞を探しています", "Looking for lyrics")
-                    : lKind == volumio::Words::Inst ? TR("歌の無い曲", "Instrumental")
-                    : lKind == volumio::Words::None ? TR("歌詞は見つかりません", "No lyrics found")
-                                                    : TR("歌詞を取りに行けません", "Can't get lyrics");
+    const char* a = lKind == volumio::Words::Wait   ? ""
+                    : lKind == volumio::Words::Inst ? TR("インスト", "Instrumental")
+                    : lKind == volumio::Words::None ? TR("歌詞なし", "No lyrics")
+                                                    : TR("歌詞を読み込めません", "Can't load lyrics");
+    if (lKind == volumio::Words::Wait) {     // 探している間は、回る輪だけ
+      int d = (millis() / 3) % 360;
+      canvas.fillArc(W / 2, L_MID, 10, 8, d, d + 270, C_SMALL);
+      lDirty = true;
+    }
     canvas.setFont(&fonts::lgfxJapanGothicP_16);
     canvas.setTextColor(C_WHITE);
     canvas.setTextDatum(middle_center);
@@ -1696,7 +1681,7 @@ void readLyricsInput(const volumio::Now& n) {
   auto act = [&](int k) {                  // 戻る・再生／一時停止・次の曲（一覧と同じ）
     if (k && !n.reachable) {
       buzz(140);
-      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
       return;
     }
     buzz(40);
@@ -1862,7 +1847,7 @@ void readVolumeInput(const volumio::Now& n) {
   auto act = [&](int k) {                  // 戻る・再生／一時停止・次の曲（一覧と同じ）
     if (k && !n.reachable) {
       buzz(140);
-      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
       return;
     }
     buzz(40);
@@ -2023,7 +2008,7 @@ void updateLeds(const volumio::Now& n) {
 void doShuffle() {
   sweepUntil = millis() + 900;
   volumio::shuffle();
-  showToast(TR("おまかせで選んでいます", "Picking songs"), "", 4000);
+  showToast(TR("選曲中", "Picking songs"), "", 4000);
 }
 
 // ---------- 操作 ----------
@@ -2092,7 +2077,7 @@ void queueTap(int h, const volumio::Now& n) {
   }
   if (!n.reachable) {
     buzz(140);
-    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   buzz(40);
@@ -2119,7 +2104,7 @@ void queueTap(int h, const volumio::Now& n) {
   if (h < Q_PICK && qTab == QTab::Albums && h < aCount) {
     sweepUntil = millis() + 900;
     volumio::playAlbum(h);              // たたいたアルバムを1曲目から流して、元の画面に戻る
-    showToast(TR("アルバムを流す用意をしています", "Getting the album ready"), "", 4000);
+    showToast(TR("読み込み中", "Loading"), "", 4000);
     slideClose(n);
   }
 }
@@ -2518,12 +2503,12 @@ void drawSettings() {
     }
     case Cfg::Scan:
       cfgTitle(cfgFirst ? TR("Wi-Fi を選んでください", "Choose Wi-Fi") : "Wi-Fi");
-      cfgCenter(TR("近くの Wi-Fi を探しています", "Looking for Wi-Fi nearby"), "", true);
+      cfgCenter(TR("Wi-Fi を探しています", "Looking for Wi-Fi"), "", true);
       cfgStrip(cfgFirst ? 6 : 1, 0, 0);
       break;
     case Cfg::Wifi: {
       cfgTitle(cfgFirst ? TR("Wi-Fi を選んでください", "Choose Wi-Fi") : "Wi-Fi");
-      if (nets.empty()) cfgCenter(TR("Wi-Fi が見つかりませんでした", "No Wi-Fi found"), TR("真ん中で探し直せます", "Tap the middle to search again"), false);
+      if (nets.empty()) cfgCenter(TR("Wi-Fi が見つかりませんでした", "No Wi-Fi found"), "", false);
       canvas.setClipRect(0, C_LIST_Y, W, listH);
       int first = (int)cfgScroll / C_ROW;
       for (int i = first; i < (int)nets.size() && i <= first + C_ROWS; i++) {
@@ -2595,12 +2580,12 @@ void drawSettings() {
       break;
     case Cfg::VolScan:
       cfgTitle("Volumio");
-      cfgCenter(TR("Volumio を探しています", "Looking for Volumio"), TR("Core2 と同じ Wi-Fi につながっているもの", "on the same Wi-Fi as this Core2"), true);
+      cfgCenter(TR("Volumio を探しています", "Looking for Volumio"), "", true);
       cfgStrip(1, 0, 0);
       break;
     case Cfg::Vol: {
       cfgTitle("Volumio");
-      if (vols.empty()) cfgCenter(TR("Volumio が見つかりませんでした", "No Volumio found"), TR("真ん中で探し直せます", "Tap the middle to search again"), false);
+      if (vols.empty()) cfgCenter(TR("Volumio が見つかりませんでした", "No Volumio found"), "", false);
       String cur = volumioName();
       for (int i = 0; i < (int)vols.size() && i < C_ROWS; i++)
         cfgRow(i, C_LIST_Y + i * C_ROW, drawVolIcon, vols[i].name, vols[i].ip, vols[i].name == cur ? 2 : 0);
@@ -2640,7 +2625,7 @@ void settingsStep() {
     if (st == WL_CONNECTED) {
       Serial.printf("[encore] %s につながった（%s）\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
       showToast(i18n::en ? "Connected to " + joinSsid : joinSsid + " につながりました",
-                cfgFirst ? TR("Volumio は自動で見つけます", "Volumio will be found automatically") : "");
+                "");
       passBuf = "";
       oldPass = "";
       closeSettings();
@@ -2836,7 +2821,7 @@ void readSettingsInput() {
 void runHit(Hit h, const volumio::Now& n) {
   if (!n.reachable) {
     buzz(140);
-    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   if (h == H_SHUFFLE) {
@@ -2901,7 +2886,7 @@ bool stepScrub(const volumio::Now& n) {
 void likeByDoubleTap(const volumio::Now& n) {
   if (!n.reachable) {
     buzz(140);
-    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   buzz();
@@ -2913,7 +2898,7 @@ void likeByDoubleTap(const volumio::Now& n) {
 void openByTap(const volumio::Now& n) {
   if (!n.reachable) {
     buzz(140);
-    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   buzz(40);
@@ -2937,7 +2922,7 @@ void quickSwipe(int dx, int dy, const volumio::Now& n) {
   }
   if (!n.reachable) {
     buzz(140);
-    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   startCover(dx < 0 ? 1 : -1, 0, n);
@@ -2949,7 +2934,7 @@ void quickSwipe(int dx, int dy, const volumio::Now& n) {
 void skipByEdge(Hit h, const volumio::Now& n) {
   if (!n.reachable) {
     buzz(140);
-    showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+    showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   bool next = h == H_EDGE_NEXT;
@@ -3016,7 +3001,7 @@ void readInput(const volumio::Now& n) {
     if (!wake()) return;
     if (!n.reachable) {
       buzz(140);
-      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
       return;
     }
     buzz(40);
@@ -3040,7 +3025,7 @@ void readInput(const volumio::Now& n) {
     if (qy >= H) {                         // 画面の下の3つ（前の曲・再生／一時停止・次の曲）
       if (!n.reachable) {
         buzz(140);
-        showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+        showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
         return;
       }
       buzz(40);
@@ -3095,7 +3080,7 @@ void readInput(const volumio::Now& n) {
         // バーの上：横は再生位置、上は歌詞。下は、すぐ下の赤い点へ向かう指なので何もしない
       } else if (!n.reachable && (side || dy > 0)) {
         buzz(140);
-        showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+        showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
       } else if (side) {
         startCover(dx < 0 ? 1 : -1, dx, n);
       } else if (dy > 0) {
@@ -3169,7 +3154,7 @@ void readInput(const volumio::Now& n) {
     pressed = H_NONE;                      // 離したときには何もしない
     if (!n.reachable) {
       buzz(140);
-      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
     } else if (h != H_LIKE) {
       buzz(80);
       slideOpen(n, false);
@@ -3177,7 +3162,7 @@ void readInput(const volumio::Now& n) {
       buzz(80);
       sweepUntil = millis() + 900;
       volumio::shuffleLiked();
-      showToast(TR("いいねした曲から選んでいます", "Picking from liked songs"), "", 4000);
+      showToast(TR("いいねした曲から選曲中", "Picking from liked songs"), "", 4000);
     }
   }
   if (t.wasReleased() && pressed != H_NONE) {
@@ -3204,7 +3189,7 @@ void readInput(const volumio::Now& n) {
     tapAt = 0;
     if (!n.reachable) {
       buzz(140);
-      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      showToast(TR("Volumio に接続できません", "Can't reach Volumio"));
       return;
     }
     flash(n.playing ? 2 : 1);
@@ -3450,8 +3435,7 @@ void loop() {
     else if (n.reachable && view == View::Volume) drawVolume(n);
     else if (n.reachable) drawPlayer(n);
     else
-      drawFull(false, TR("Volumio を探しています", "Looking for Volumio"), TR("Core2 と同じ Wi-Fi につながった", "It needs to be on the same"),
-               TR("Volumio を見つけしだい使えます", "Wi-Fi as this Core2"));
+      drawFull(TR("Volumio を探しています", "Looking for Volumio"));
     peekTouch();
     // 送るのにも 30 ms ほどかかるので、上と下の半分に分けて、その間にも触れているかをのぞく
     M5.Display.setClipRect(0, 0, W, H / 2);

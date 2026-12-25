@@ -1397,7 +1397,7 @@ void doPlayAlbum(int index) {
   songFilter(f, "browse");
   JsonDocument a(&psram);
   if (!getJson("/api/v1/browse?uri=" + urlEncode(uri), a, &f, 8000)) {
-    toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+    toast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   JsonDocument out(&psram);
@@ -1407,7 +1407,7 @@ void doPlayAlbum(int index) {
     if ((type == "song" || type == "track") && !it["uri"].isNull()) copySong(it, list.add<JsonObject>());
   });
   if (!list.size()) {
-    toast(TR("このアルバムに流せる曲がありません", "No playable songs in this album"));
+    toast(TR("再生できる曲がありません", "No playable songs"));
     return;
   }
   saveUndo();
@@ -1416,12 +1416,11 @@ void doPlayAlbum(int index) {
   String body;
   serializeJson(out, body);
   if (!postJson("/api/v1/replaceAndPlay", body)) {
-    toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+    toast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   undoUntil_ = undoValid_ ? millis() + kUndoAlbumMs : 0;
-  if (i18n::en) toast("Playing “" + title + "”", undoValid_ ? "Tap shuffle within 15 s to undo" : "");
-  else toast("「" + title + "」を流します", undoValid_ ? "15秒以内におまかせのボタンで元に戻せます" : "");
+  toast(title);                              // 元に戻せる間は、おまかせのボタンが「元に戻す」の絵になる
 }
 
 void saveUndo() {
@@ -1443,7 +1442,7 @@ void saveUndo() {
 
 void doShuffle() {
   if (!loadAlbums()) {   // 錠：albums_ を書くのは、この作業のタスクだけなので、ここで読むのに錠は要らない
-    toast(TR("アルバムが見つかりませんでした", "Album not found"), TR("Volumio のライブラリを確かめてください", "Check your Volumio library"));
+    toast(TR("アルバムがありません", "No albums"));
     return;
   }
   saveUndo();
@@ -1478,7 +1477,7 @@ void doShuffle() {
   }
   heap_caps_free(order);
   if (!chosen.size()) {
-    toast(TR("流せる曲が見つかりませんでした", "No playable songs found"));
+    toast(TR("再生できる曲がありません", "No playable songs"));
     return;
   }
   out["item"] = chosen[0];
@@ -1486,13 +1485,12 @@ void doShuffle() {
   String body;
   serializeJson(out, body);
   if (!postJson("/api/v1/replaceAndPlay", body)) {
-    toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+    toast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   for (size_t k = 0; k < chosen.size(); k++) recentAdd(seen[k]);
   undoUntil_ = undoValid_ ? millis() + kUndoMs : 0;
-  if (i18n::en) toast("Shuffling " + String(chosen.size()) + " songs", undoValid_ ? "Tap the same button within 6 s to undo" : "");
-  else toast(String(chosen.size()) + " 曲をおまかせで", undoValid_ ? "6秒以内に同じボタンで元に戻せます" : "");
+  toast(i18n::en ? "Shuffle: " + String(chosen.size()) + " songs" : "おまかせ " + String(chosen.size()) + "曲");
 }
 
 void doUndo() {
@@ -1507,8 +1505,8 @@ void doUndo() {
   out["index"] = i;
   String body;
   serializeJson(out, body);
-  if (postJson("/api/v1/replaceAndPlay", body)) toast(TR("元の並びに戻しました", "Restored the previous queue"));
-  else toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+  if (postJson("/api/v1/replaceAndPlay", body)) toast(TR("元に戻しました", "Restored"));
+  else toast(TR("Volumio に接続できません", "Can't reach Volumio"));
 }
 
 // ---------- いいね ----------
@@ -1523,7 +1521,7 @@ void doLike() {
   JsonDocument st(&psram);
   if (!getJson("/api/v1/getState", st, nullptr, 4000)) {
     restoreLiked(likedBefore_);
-    toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+    toast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   String uri = st["uri"] | "";
@@ -1548,7 +1546,7 @@ void doLike() {
   }
   if (!sioEmit(was ? "removeFromFavourites" : "addToFavourites", data)) {
     restoreLiked(was);
-    toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+    toast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   for (int i = 0; i < 6; i++) {          // 反映を確かめる（届いても少し遅れることがある）
@@ -1558,13 +1556,13 @@ void doLike() {
         Lock l;
         now_.liked = !was;
       }
-      if (was) toast(TR("お気に入りから外しました", "Removed from favorites"));
-      else toast(TR("お気に入りに入れました", "Added to favorites"), TR("ハートの長押しで、いいねした曲からおまかせ", "Hold the heart to shuffle liked songs"));
+      if (was) toast(TR("お気に入りから削除しました", "Removed from favorites"));
+      else toast(TR("お気に入りに追加しました", "Added to favorites"));
       return;
     }
   }
   restoreLiked(was);
-  toast(TR("お気に入りが変わりませんでした", "Favorites didn't change"));
+  toast(TR("お気に入りを変更できませんでした", "Couldn't change favorites"));
 }
 
 // ---------- いいねした曲からおまかせ ----------
@@ -1574,7 +1572,7 @@ void doShuffleLiked() {
   f["navigation"]["lists"][0]["items"][0]["name"] = true;
   JsonDocument d(&psram);
   if (!getJson("/api/v1/browse?uri=favourites", d, &f, 8000)) {
-    toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+    toast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   // 流せる曲だけを数え、ランダムな順に並べて先頭から選ぶ
@@ -1585,7 +1583,7 @@ void doShuffleLiked() {
     if (u.length() && (type == "song" || type == "track")) songs.push_back(it);
   });
   if (songs.empty()) {
-    toast(TR("いいねした曲がありません", "No liked songs yet"), TR("ハートを押すと、ここから選べるようになります", "Tap the heart to add songs here"));
+    toast(TR("いいねした曲がありません", "No liked songs"));
     return;
   }
   for (size_t i = songs.size() - 1; i > 0; i--) std::swap(songs[i], songs[esp_random() % (i + 1)]);
@@ -1602,13 +1600,13 @@ void doShuffleLiked() {
   String body;
   serializeJson(out, body);
   if (!postJson("/api/v1/replaceAndPlay", body)) {
-    toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+    toast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
   undoUntil_ = undoValid_ ? millis() + kUndoMs : 0;
   if (i18n::en)
-    toast("Shuffling " + String(chosen.size()) + " liked songs", undoValid_ ? "Tap the same button within 6 s to undo" : "");
-  else toast("いいねした " + String(chosen.size()) + " 曲をおまかせで", undoValid_ ? "6秒以内に同じボタンで元に戻せます" : "");
+    toast("Shuffle: " + String(chosen.size()) + " liked songs");
+  else toast("いいねした曲から " + String(chosen.size()) + "曲");
 }
 
 // ---------- 次に流れる曲 ----------
@@ -1809,8 +1807,7 @@ void readRemote(JsonDocument& d) {
     remoteDoneSeen_ = true;
   }
   if (how == -1) {
-    if (i18n::en) toast("No \"" + key + "\" button yet", "Add it to the remote in the SwitchBot app");
-    else toast("「" + key + "」のボタンがありません", "SwitchBot のアプリで足すと使えます");
+    toast(i18n::en ? "\"" + key + "\" isn't set up" : "「" + key + "」が未登録");
   } else if (how == 0) {
     toast(TR("送れませんでした", "Couldn't send"));
   }
@@ -1887,7 +1884,7 @@ void askRemote(const String& what) {
   static uint32_t told = 0;                  // 押したままのときに、何度も知らせない
   if (what != "h0" && (!told || millis() - told > 4000)) {
     told = millis();
-    toast(TR("Volumio に届きませんでした", "Couldn't reach Volumio"));
+    toast(TR("Volumio に接続できません", "Can't reach Volumio"));
   }
 }
 
