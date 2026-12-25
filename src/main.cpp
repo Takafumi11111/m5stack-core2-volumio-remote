@@ -96,7 +96,7 @@ uint32_t vibeUntil = 0;
 // LED と電池
 uint32_t sweepUntil = 0;
 // 画面のどこをさわったか
-enum Hit { H_NONE, H_SHUFFLE, H_LIKE, H_TAP, H_EDGE_PREV, H_EDGE_NEXT, H_TEXT, H_SEEK, H_PREV, H_TOGGLE, H_NEXT };
+enum Hit { H_NONE, H_SHUFFLE, H_LIKE, H_TAP, H_EDGE_PREV, H_EDGE_NEXT, H_TEXT, H_ALBUMS, H_SEEK, H_PREV, H_TOGGLE, H_NEXT };
 int seekPreview = -1;    // 再生位置をなぞっている間の秒（-1 はなぞっていない）
 // 前の曲・次の曲の長押しで、再生位置を戻す・進める（押している間は seekPreview を動かし、離したらそこへ飛ぶ）
 int scrubDir = 0;        // -1 戻す・1 進める・0 していない
@@ -195,6 +195,8 @@ struct Cover {
 constexpr int COVER_GAP = 12;         // となりのジャケットとの間
 // ジャケットをたたく所：左から 56・52・56 点（約 7 mm ずつ）で、前の曲・再生／一時停止・次の曲。
 // 指で押すには小さめなので、端はジャケットの外の余白（12）まで押せるようにする
+bool noSong = false;                   // 曲が選ばれていない（文字の所に、流し始めるボタンを出している）
+constexpr int PICK_H = 44, PICK_Y[2] = {ART_Y + ART - 2 * PICK_H - 8, ART_Y + ART - PICK_H};   // そのボタン（下はジャケットの下にそろえる）
 constexpr int EDGE = 44;              // ジャケットの中での端の幅
 constexpr uint32_t MARK_MS = 4000;    // 触ってから、端の印を出しておく時間
 
@@ -222,10 +224,13 @@ bool hintDue = true;                  // 次に再生の画面が出たら知ら
 enum class View { Player, Queue, Settings };
 View view = View::Player;
 uint32_t queueTouchedAt = 0;          // 一覧を最後にさわった時刻
-int queuePressed = -1;                // 一覧で押している行（0〜）、帯の絵は 100〜102
+int queuePressed = -1;                // 一覧で押している行（0〜）、帯の絵は Q_STRIP〜
 constexpr int Q_Y = 36, Q_ROW = 43, Q_ROWS = 4;   // 一覧の行：上 36 から 43 ずつ、見えるのは 4 行（208 まで）。見出しは 0〜36
 constexpr int Q_BOTTOM = Q_Y + Q_ROW * Q_ROWS;
-constexpr int Q_STRIP = 100;          // 一覧の下の帯の絵（100〜102）
+// さわった所の番号：行とアルバムは 0〜。ほかは、アルバムが何百枚あっても重ならない大きな番号にする
+constexpr int Q_PICK = 9000;           // 次の曲が無いときのボタン（9000 おまかせで流す・9001 アルバムを選ぶ）
+constexpr int Q_PICK_Y = 112, Q_PICK_W = (W - 3 * M) / 2;
+constexpr int Q_STRIP = 9100;          // 一覧の下の帯の絵（9100〜9102）
 volumio::QItem* qItems = nullptr;     // 画面の側の写し（一覧が新しくなったときだけ写し直す）
 int qCount = 0;
 bool qReady = false, qFailed = false;
@@ -482,18 +487,17 @@ void drawLine(const String& s, const lgfx::IFont* font, uint16_t color, int boxY
 }
 
 // ---------- 絵（白い線と面だけで描く） ----------
-void iconShuffle(int cx, int cy, uint16_t c) {
-  canvas.drawWideLine(cx - 9, cy - 5, cx - 4, cy - 5, 1, c);
-  canvas.drawWideLine(cx - 4, cy - 5, cx + 3, cy + 5, 1, c);
-  canvas.drawWideLine(cx + 3, cy + 5, cx + 7, cy + 5, 1, c);
-  canvas.drawWideLine(cx - 9, cy + 5, cx - 4, cy + 5, 1, c);
-  canvas.drawWideLine(cx - 4, cy + 5, cx + 3, cy - 5, 1, c);
-  canvas.drawWideLine(cx + 3, cy - 5, cx + 7, cy - 5, 1, c);
-  canvas.fillTriangle(cx + 6, cy - 9, cx + 6, cy - 1, cx + 10, cy - 5, c);
-  canvas.fillTriangle(cx + 6, cy + 1, cx + 6, cy + 9, cx + 10, cy + 5, c);
+void iconShuffle(int cx, int cy, uint16_t c) {   // 左右とも cx から 9 まで（丸の中で両側の空きが同じになる）
+  for (int k = -1; k <= 1; k += 2) {
+    canvas.drawWideLine(cx - 8, cy - 5 * k, cx - 4, cy - 5 * k, 1, c);
+    canvas.drawWideLine(cx - 4, cy - 5 * k, cx + 3, cy + 5 * k, 1, c);
+    canvas.drawWideLine(cx + 3, cy + 5 * k, cx + 6, cy + 5 * k, 1, c);
+    canvas.fillTriangle(cx + 5, cy + 5 * k - 4, cx + 5, cy + 5 * k + 4, cx + 9, cy + 5 * k, c);
+  }
 }
 
 void iconUndo(int cx, int cy, uint16_t c) {
+  cy -= 1;
   canvas.fillArc(cx + 1, cy + 3, 8, 6, 180, 360, c);
   canvas.fillArc(cx + 1, cy + 3, 8, 6, 0, 40, c);
   canvas.fillTriangle(cx - 11, cy + 1, cx - 3, cy + 1, cx - 7, cy + 7, c);
@@ -505,13 +509,15 @@ void iconBusy(int cx, int cy, uint16_t c) {
 }
 
 void iconPause(int cx, int cy, uint16_t c) {
-  canvas.fillRect(cx - 6, cy - 7, 4, 14, c);
-  canvas.fillRect(cx + 2, cy - 7, 4, 14, c);
+  canvas.fillRect(cx - 6, cy - 7, 4, 15, c);
+  canvas.fillRect(cx + 3, cy - 7, 4, 15, c);
 }
 
-void iconPlay(int cx, int cy, uint16_t c) { canvas.fillTriangle(cx - 5, cy - 8, cx - 5, cy + 8, cx + 8, cy, c); }
+// 三角は、幅の真ん中ではなく、重さの真ん中を cx に合わせる（幅で合わせると、丸の中で太いほうへ寄って見える）
+void iconPlay(int cx, int cy, uint16_t c) { canvas.fillTriangle(cx - 4, cy - 8, cx - 4, cy + 8, cx + 9, cy, c); }
 
 void iconHeart(int cx, int cy, bool filled, uint16_t c, uint16_t back) {
+  cy += 1;                                  // 上のふくらみが重いので、下へ寄せて真ん中に見せる
   canvas.fillCircle(cx - 4, cy - 3, 5, c);
   canvas.fillCircle(cx + 4, cy - 3, 5, c);
   canvas.fillTriangle(cx - 9, cy - 1, cx + 9, cy - 1, cx, cy + 8, c);
@@ -531,18 +537,19 @@ void iconBattery(int x, int y, int level, bool low, uint16_t c) {
 }
 
 void iconPrev(int cx, int cy, uint16_t c) {
-  canvas.fillTriangle(cx + 1, cy - 7, cx + 1, cy + 7, cx - 7, cy, c);
-  canvas.fillTriangle(cx + 9, cy - 7, cx + 9, cy + 7, cx + 1, cy, c);
+  canvas.fillTriangle(cx - 1, cy - 7, cx - 1, cy + 7, cx - 9, cy, c);
+  canvas.fillTriangle(cx + 7, cy - 7, cx + 7, cy + 7, cx - 1, cy, c);
 }
 
 void iconBack(int cx, int cy, uint16_t c) {   // 戻る（左向きの矢印）
+  cx += 1;
   canvas.fillTriangle(cx - 9, cy, cx - 2, cy - 7, cx - 2, cy + 7, c);
-  canvas.fillRect(cx - 3, cy - 2, 12, 4, c);
+  canvas.fillRect(cx - 3, cy - 1, 12, 3, c);
 }
 
 void iconNext(int cx, int cy, uint16_t c) {
-  canvas.fillTriangle(cx - 1, cy - 7, cx - 1, cy + 7, cx + 7, cy, c);
-  canvas.fillTriangle(cx - 9, cy - 7, cx - 9, cy + 7, cx - 1, cy, c);
+  canvas.fillTriangle(cx + 1, cy - 7, cx + 1, cy + 7, cx + 9, cy, c);
+  canvas.fillTriangle(cx - 7, cy - 7, cx - 7, cy + 7, cx + 1, cy, c);
 }
 
 // ---------- 画面 ----------
@@ -623,6 +630,23 @@ void drawFull(bool wifiIcon, const String& title, const String& l1, const String
   canvas.drawString(l2, W / 2, top + 32 + 16 + 24 + 8 + 22 + 3);
 }
 
+// ジャケットの外の印。dir は向き（-1 左・1 右）。押している間は白く
+void drawEdgeMark(int cx, int cy, int dir, bool on) {
+  uint16_t c = on ? C_WHITE : C_SMALL;
+  canvas.drawWideLine(cx - 2 * dir, cy - 9, cx + 2 * dir, cy, 1, c);
+  canvas.drawWideLine(cx + 2 * dir, cy, cx - 2 * dir, cy + 9, 1, c);
+}
+
+// 流す曲が無いときの、字の入ったボタン。main は白い地（おすすめのほう）
+void drawChoice(int x, int y, int w, int h, const char* text, bool main, bool on) {
+  uint16_t back = main ? (on ? rgb(190, 190, 196) : rgb(245, 245, 247)) : lighten(bg[y + h / 2], on ? 0.32f : 0.14f);
+  canvas.fillRoundRect(x, y, w, h, 8, back);
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  canvas.setTextColor(main ? rgb(23, 23, 26) : C_WHITE);
+  canvas.setTextDatum(middle_center);
+  canvas.drawString(text, x + w / 2, y + h / 2);
+}
+
 // ジャケットの枠（角の丸み 6。角の外は背景の色で塗る）。なぞっている間は中のジャケットがずれて、空いた所に曲送りの絵が見える
 void drawCover() {
   if (cover.phase != Cover::Still) {
@@ -642,13 +666,11 @@ void drawCover() {
   } else {
     art.pushSprite(&canvas, ART_X, ART_Y);
   }
-  // 端をたたける印（触ってから 4 秒だけ）。なぞっている間は、下の曲送りの絵が隠れるので出さない
-  if (cover.phase != Cover::Drag && millis() - lastInput < MARK_MS) {
-    int y = ART_Y + ART / 2, l = ART_X + 24, r = ART_X + ART - 24;
-    canvas.fillCircle(l, y, 16, pressed == H_EDGE_PREV ? rgb(96, 96, 104) : rgb(24, 24, 28));
-    canvas.fillCircle(r, y, 16, pressed == H_EDGE_NEXT ? rgb(96, 96, 104) : rgb(24, 24, 28));
-    iconPrev(l - 1, y, C_WHITE);
-    iconNext(r + 1, y, C_WHITE);
+  // 端をたたける印（触ってから 4 秒だけ）：ジャケットを隠さないよう、左右の外の空き（幅 12）の真ん中に細い山形で出す
+  if (!noSong && cover.phase != Cover::Drag && millis() - lastInput < MARK_MS) {
+    int y = ART_Y + ART / 2;
+    drawEdgeMark(ART_X / 2, y, -1, pressed == H_EDGE_PREV);
+    drawEdgeMark(ART_X + ART + M / 2, y, 1, pressed == H_EDGE_NEXT);
   }
   for (int dy = 0; dy < 6; dy++)
     for (int dx = 0; dx < 6; dx++) {
@@ -698,6 +720,7 @@ void drawPlayer(const volumio::Now& n) {
   iconBattery(W - M - 23, HEAD_Y + 1, batteryLevel, lowBattery, C_SMALL);
   iconWifi(W - M - 23 - 6 - 7, HEAD_Y + 11, C_SMALL);
 
+  noSong = !n.title.length();
   drawCover();
   drawHint();
   peekTouch();
@@ -707,26 +730,38 @@ void drawPlayer(const volumio::Now& n) {
     shownTitle = n.title;
     marqueeStart = millis();
   }
-  int y = ART_Y + (BTN_Y - 4 - ART_Y - 72) / 2;
-  drawLine(n.title.length() ? n.title : String(TR("曲が選ばれていません", "No song selected")), &fonts::lgfxJapanGothicP_20, C_WHITE, y, 24, 20);
-  drawLine(n.artist, &fonts::lgfxJapanGothicP_16, C_ARTIST, y + 30, 20, 16);
-  drawLine(n.album, &fonts::lgfxJapanGothicP_16, C_ALBUM, y + 52, 20, 16);
+  if (noSong) {
+    // 曲が無いとき：ここからすぐ流し始められるように、ボタンを2つ
+    canvas.setFont(&fonts::lgfxJapanGothicP_12);
+    canvas.setTextColor(C_SMALL);
+    canvas.setTextDatum(middle_center);
+    canvas.drawString(TR("曲が選ばれていません", "No song selected"), TEXT_X + TEXT_W / 2, (ART_Y + PICK_Y[0]) / 2);
+    const char* mix = volumio::busy() ? TR("選んでいます", "Picking songs")
+                      : millis() < volumio::undoUntil() ? TR("元に戻す", "Undo") : TR("おまかせで流す", "Play a mix");
+    drawChoice(TEXT_X, PICK_Y[0], TEXT_W, PICK_H, mix, true, pressed == H_SHUFFLE);
+    drawChoice(TEXT_X, PICK_Y[1], TEXT_W, PICK_H, TR("アルバムを選ぶ", "Pick an album"), false, pressed == H_ALBUMS);
+  } else {
+    int y = ART_Y + (BTN_Y - 4 - ART_Y - 72) / 2;
+    drawLine(n.title, &fonts::lgfxJapanGothicP_20, C_WHITE, y, 24, 20);
+    drawLine(n.artist, &fonts::lgfxJapanGothicP_16, C_ARTIST, y + 30, 20, 16);
+    drawLine(n.album, &fonts::lgfxJapanGothicP_16, C_ALBUM, y + 52, 20, 16);
 
-  // 画面のボタン：おまかせ（直後の6秒は「元に戻す」）・いいね
-  for (int i = 0; i < 2; i++) {
-    int cx = BTN_X[i] + BTN / 2, cy = BTN_Y + BTN / 2;
-    canvas.fillCircle(cx, cy, BTN / 2, lighten(bg[cy], pressed == H_SHUFFLE + i ? 0.32f : 0.14f));
-  }
-  int sx = BTN_X[0] + BTN / 2, hx = BTN_X[1] + BTN / 2, by = BTN_Y + BTN / 2;
-  if (volumio::busy()) iconBusy(sx, by, C_WHITE);
-  else if (millis() < volumio::undoUntil()) iconUndo(sx, by, C_WHITE);
-  else iconShuffle(sx, by, C_WHITE);
-  iconHeart(hx, by, n.liked, C_WHITE, lighten(bg[by], pressed == H_LIKE ? 0.32f : 0.14f));
-  // ハートを押し続けている間、まわりに輪が満ちていく（満ちたら、いいねした曲からおまかせ）
-  uint32_t held = millis() - pressAt;
-  if (pressed == H_LIKE && held > 150) {
-    float k = min(1.0f, (held - 150) / float(LONG_MS - 150));
-    canvas.fillArc(hx, by, BTN / 2 + 4, BTN / 2 + 2, 270, 270 + 360 * k, C_WHITE);
+    // 画面のボタン：おまかせ（直後の6秒は「元に戻す」）・いいね
+    for (int i = 0; i < 2; i++) {
+      int cx = BTN_X[i] + BTN / 2, cy = BTN_Y + BTN / 2;
+      canvas.fillCircle(cx, cy, BTN / 2, lighten(bg[cy], pressed == H_SHUFFLE + i ? 0.32f : 0.14f));
+    }
+    int sx = BTN_X[0] + BTN / 2, hx = BTN_X[1] + BTN / 2, by = BTN_Y + BTN / 2;
+    if (volumio::busy()) iconBusy(sx, by, C_WHITE);
+    else if (millis() < volumio::undoUntil()) iconUndo(sx, by, C_WHITE);
+    else iconShuffle(sx, by, C_WHITE);
+    iconHeart(hx, by, n.liked, C_WHITE, lighten(bg[by], pressed == H_LIKE ? 0.32f : 0.14f));
+    // ハートを押し続けている間、まわりに輪が満ちていく（満ちたら、いいねした曲からおまかせ）
+    uint32_t held = millis() - pressAt;
+    if (pressed == H_LIKE && held > 150) {
+      float k = min(1.0f, (held - 150) / float(LONG_MS - 150));
+      canvas.fillArc(hx, by, BTN / 2 + 4, BTN / 2 + 2, 270, 270 + 360 * k, C_WHITE);
+    }
   }
 
   // 再生位置（取ったあとは手元で進めて見せる）
@@ -756,12 +791,13 @@ void drawPlayer(const volumio::Now& n) {
   if (millis() < flashUntil) {
     int cx = ART_X + ART / 2, cy = ART_Y + ART / 2;
     canvas.fillCircle(cx, cy, 28, rgb(24, 24, 28));
-    if (flashIcon == 1) canvas.fillTriangle(cx - 8, cy - 13, cx - 8, cy + 13, cx + 13, cy, C_WHITE);
+    if (flashIcon == 1) canvas.fillTriangle(cx - 7, cy - 13, cx - 7, cy + 13, cx + 14, cy, C_WHITE);
     if (flashIcon == 2) {
-      canvas.fillRect(cx - 10, cy - 12, 7, 24, C_WHITE);
-      canvas.fillRect(cx + 3, cy - 12, 7, 24, C_WHITE);
+      canvas.fillRect(cx - 10, cy - 12, 7, 25, C_WHITE);
+      canvas.fillRect(cx + 4, cy - 12, 7, 25, C_WHITE);
     }
     if (flashIcon >= 3) {
+      cy += 2;                              // iconHeart と同じ理由
       canvas.fillCircle(cx - 7, cy - 5, 8, C_WHITE);
       canvas.fillCircle(cx + 7, cy - 5, 8, C_WHITE);
       canvas.fillTriangle(cx - 15, cy - 2, cx + 15, cy - 2, cx, cy + 14, C_WHITE);
@@ -1027,7 +1063,15 @@ void drawQueue(const volumio::Now& n) {
     canvas.fillArc(W / 2, 100, 10, 8, a, a + 270, C_SMALL);
     canvas.drawString(TR("読み込んでいます", "Loading"), W / 2, 132);
   } else if (!count) {
-    canvas.drawString(TR("この先の曲はありません", "Nothing queued after this"), W / 2, 114);
+    if (qTab == QTab::Next) {
+      canvas.drawString(n.title.length() ? TR("次の曲は決まっていません", "Nothing queued after this")
+                                         : TR("曲が選ばれていません", "No song selected"), W / 2, 84);
+      drawChoice(M, Q_PICK_Y, Q_PICK_W, PICK_H, TR("おまかせで流す", "Play a mix"), true, queuePressed == Q_PICK);
+      drawChoice(W - M - Q_PICK_W, Q_PICK_Y, Q_PICK_W, PICK_H, TR("アルバムを選ぶ", "Pick an album"), false,
+                 queuePressed == Q_PICK + 1);
+    } else {
+      canvas.drawString(TR("アルバムがありません", "No albums"), W / 2, 114);
+    }
   }
 
   peekTouch();
@@ -1362,7 +1406,9 @@ void doShuffle() {
 
 // ---------- 操作 ----------
 Hit hitAt(int x, int y) {
-  for (int i = 0; i < 2; i++)   // 画面のボタン（押せる所はまわり 4 広い）
+  if (noSong && x >= TEXT_X - 4 && y >= PICK_Y[0] - 4 && y < BTN_Y + BTN + 4)
+    return y < PICK_Y[1] - 4 ? H_SHUFFLE : H_ALBUMS;
+  for (int i = 0; i < 2 && !noSong; i++)   // 画面のボタン（押せる所はまわり 4 広い）
     if (x >= BTN_X[i] - 4 && x < BTN_X[i] + BTN + 4 && y >= BTN_Y - 4 && y < BTN_Y + BTN + 4) return Hit(H_SHUFFLE + i);
   if (y >= RULE_Y) return x < W / 3 ? H_PREV : x < W * 2 / 3 ? H_TOGGLE : H_NEXT;   // 下の細い帯の絵
   if (y >= BTN_Y + BTN + 4) return H_SEEK;  // 再生位置のバーと時間の所（168〜210）
@@ -1394,13 +1440,15 @@ void doTransport(Hit h, const volumio::Now& n) {
   if (h == H_TOGGLE) volumio::togglePlay();
 }
 
-// 一覧の上でさわった所：行は 0〜、帯の絵は 100〜102、見出しは 200（次の曲）・201（アルバム）、ほかは -1
-constexpr int Q_TAB = 200;
+// 一覧の上でさわった所：行は 0〜、帯の絵は Q_STRIP〜、見出しは Q_TAB（次の曲）・+1（アルバム）、ほかは -1
+constexpr int Q_TAB = 9200;
 int queueHit(int x, int y) {
   if (y >= RULE_Y) return x < W / 3 ? Q_STRIP : x < W * 2 / 3 ? Q_STRIP + 1 : Q_STRIP + 2;
   if (y < Q_Y) return x < W / 2 ? Q_TAB : Q_TAB + 1;   // 見出し：画面の左半分と右半分
   if (y >= Q_BOTTOM) return -1;
   if (qTab == QTab::Next) {
+    if (qShowing && !qFailed && !qCount)     // 次の曲が無いとき：2つのボタン（まわり 4 広い）
+      return y >= Q_PICK_Y - 4 && y < Q_PICK_Y + PICK_H + 4 ? (x < W / 2 ? Q_PICK : Q_PICK + 1) : -1;
     int i = (y - Q_Y + (int)qScroll) / Q_ROW;
     return i < rowCount() ? i : -1;
   }
@@ -1426,14 +1474,23 @@ void queueTap(int h, const volumio::Now& n) {
     return;
   }
   buzz(40);
+  if (h == Q_PICK) {
+    if (!volumio::busy()) doShuffle();
+    slideClose(n);
+    return;
+  }
+  if (h == Q_PICK + 1) {
+    slideTab(QTab::Albums, n, false);
+    return;
+  }
   if (h == Q_STRIP) slideClose(n);
   if (h == Q_STRIP + 1) volumio::togglePlay();
   if (h == Q_STRIP + 2) volumio::next();
-  if (h < Q_STRIP && qTab == QTab::Next && qShowing && h < qCount) {
+  if (h < Q_PICK && qTab == QTab::Next && qShowing && h < qCount) {
     volumio::playAt(qItems[h].index);   // たたいた曲から流して、元の画面に戻る
     slideClose(n);
   }
-  if (h < Q_STRIP && qTab == QTab::Albums && h < aCount) {
+  if (h < Q_PICK && qTab == QTab::Albums && h < aCount) {
     sweepUntil = millis() + 900;
     volumio::playAlbum(h);              // たたいたアルバムを1曲目から流して、元の画面に戻る
     showToast(TR("アルバムを流す用意をしています", "Getting the album ready"), "", 4000);
@@ -2163,6 +2220,9 @@ void runHit(Hit h, const volumio::Now& n) {
   } else if (h == H_LIKE) {
     buzz();
     volumio::toggleLike();
+  } else if (h == H_ALBUMS) {
+    buzz(40);
+    slideOpen(n, false);                   // 曲が無いときは、アルバムから開く
   } else {
     doTransport(h, n);
   }

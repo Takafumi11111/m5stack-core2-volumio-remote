@@ -6,7 +6,8 @@ An unofficial touch remote for [Volumio](https://volumio.com/) that runs on the 
 
 ![Demo](docs/demo_en.webp)
 
-- **Tap** the left / right edge of the cover for previous / next, the middle to play / pause; **double‑tap** the middle to like
+- **Tap** the left / right edge of the cover for previous / next, the middle to play / pause; **double‑tap** the middle to like. The ‹ › marks show beside the cover for 4 seconds after a touch
+- When no song is selected, or nothing is queued next, two buttons appear: **Play a mix** and **Pick an album**
 - **Swipe** left / right to skip, **swipe down** (or tap the title) for Up next; swipe left there for Albums, ← to close
 - **Hold** ◀◀ / ▶▶ to rewind / fast‑forward
 - **Hold** the middle button to open or close Settings (Wi‑Fi, Volumio, language, LED)
