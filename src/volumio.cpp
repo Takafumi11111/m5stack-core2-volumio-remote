@@ -1785,7 +1785,7 @@ String remoteUrl() { return baseUrl() + ":" + kLyricsPort + "/api/remote"; }
 // 返事を写す。送れなかった音量のボタンがあれば知らせる
 void readRemote(JsonDocument& d) {
   String key;
-  int how = 1;                               // 1 送れた・0 断られた・-1 そのボタンが無い
+  int how = 1;                               // 1 知らせ無し・0 断られた・-1 そのボタンが無い・2 返事が無い
   {
     Lock l;
     remote_.known = remote_.here = true;
@@ -1801,7 +1801,7 @@ void readRemote(JsonDocument& d) {
     if (remoteDoneSeen_ && n != remoteDone_ && volumeWatch_) {
       key = String(done["key"] | "");
       JsonVariant ok = done["ok"];
-      how = ok.is<const char*>() ? -1 : ok.is<bool>() && !ok.as<bool>() ? 0 : 1;   // null は、届いたか分からないだけ
+      how = !key.length() ? 1 : ok.isNull() ? 2 : ok.is<const char*>() ? -1 : ok.as<bool>() ? 1 : 0;
     }
     remoteDone_ = n;
     remoteDoneSeen_ = true;
@@ -1809,7 +1809,9 @@ void readRemote(JsonDocument& d) {
   if (how == -1) {
     toast(i18n::en ? "\"" + key + "\" isn't set up" : "「" + key + "」が未登録");
   } else if (how == 0) {
-    toast(TR("送れませんでした", "Couldn't send"));
+    toast(TR("動かせません", "Refused"));
+  } else if (how == 2) {
+    toast(TR("応答なし", "No response"));
   }
 }
 

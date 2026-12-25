@@ -740,6 +740,7 @@ void knowLyricHint() {                // 上になぞって歌詞を開けたら
   prefs.putUChar("hintL", lyricHints);
 }
 
+int barWidth() { return W - 2 * M - (volumio::remote().until ? 18 : 0); }   // 再生位置の線の長さ
 Hit btnHit(int i) { return i == 0 ? H_SHUFFLE : i == 1 ? H_LIKE : H_VOLUME; }
 
 void drawPlayer(const volumio::Now& n) {
@@ -773,9 +774,7 @@ void drawPlayer(const volumio::Now& n) {
   } else {
     int y = ART_Y + (BTN_Y - 4 - ART_Y - 72) / 2;
     drawLine(n.title, &fonts::lgfxJapanGothicP_20, C_WHITE, y, 24, 20);
-    bool until = volumio::remote().until;   // 「この曲で止める」の間は、アーティストの所に出す（Glimpse と同じ）
-    drawLine(until ? String(TR("この曲で停止", "Stops after this")) : n.artist, &fonts::lgfxJapanGothicP_16, until ? C_WHITE : C_ARTIST,
-             y + 30, 20, 16);
+    drawLine(n.artist, &fonts::lgfxJapanGothicP_16, C_ARTIST, y + 30, 20, 16);
     drawLine(n.album, &fonts::lgfxJapanGothicP_16, C_ALBUM, y + 52, 20, 16);
 
     // 画面のボタン：おまかせ（直後の6秒は「元に戻す」）・いいね・音量（動かせるときだけ）
@@ -802,9 +801,12 @@ void drawPlayer(const volumio::Now& n) {
   if (n.playing) pos = (n.seekMs + (millis() - n.fetchedAt)) / 1000;
   if (n.durationS) pos = min(pos, n.durationS);
   if (seekPreview >= 0) pos = seekPreview;   // なぞっている間は、指の所を出す
-  canvas.fillRoundRect(M, BAR_Y, W - 2 * M, 4, 2, C_TRACK);
-  if (n.durationS) canvas.fillRoundRect(M, BAR_Y, (W - 2 * M) * pos / n.durationS, 4, 2, C_WHITE);
-  if (seekPreview >= 0 && n.durationS) canvas.fillCircle(M + (W - 2 * M) * pos / n.durationS, BAR_Y + 2, 6, C_WHITE);
+  // この曲で止める間は、線を短くして、その先に ■ を置く（Glimpse と同じ。くっつけると、つまみに見えるので離す）
+  int bar = barWidth();
+  if (bar < W - 2 * M) canvas.fillRoundRect(W - M - 12, BAR_Y - 4, 12, 12, 1, C_WHITE);
+  canvas.fillRoundRect(M, BAR_Y, bar, 4, 2, C_TRACK);
+  if (n.durationS) canvas.fillRoundRect(M, BAR_Y, bar * pos / n.durationS, 4, 2, C_WHITE);
+  if (seekPreview >= 0 && n.durationS) canvas.fillCircle(M + bar * pos / n.durationS, BAR_Y + 2, 6, C_WHITE);
   canvas.setFont(&fonts::lgfxJapanGothicP_12);
   canvas.setTextColor(C_SMALL);
   canvas.setTextDatum(top_left);
@@ -1122,28 +1124,23 @@ void drawQueue(const volumio::Now& n) {
   canvas.setClipRect(0, Q_Y, W, Q_BOTTOM - Q_Y);
   if (qTab == QTab::Next) {
     int head = headRows(), first = max(0, (int)qScroll / Q_ROW - head);
-    if (head) {                               // この曲で止める：選ぶと白くなり、鳴らない曲を薄くする（Glimpse と同じ）
-      int y = Q_Y - (int)qScroll, cx = M + Q_THUMB / 2, cy = y + (Q_ROW - 1) / 2;
+    if (head) {                               // いまの曲のジャケット → ■ 停止。選ぶと白くなり、鳴らない曲を薄くする（Glimpse と同じ）
+      int y = Q_Y - (int)qScroll + (Q_ROW - Q_THUMB) / 2, cy = y + Q_THUMB / 2;
       bool down = queuePressed == Q_STOP && !qDragging;
       uint16_t ink = rem.until ? rgb(23, 23, 26) : C_WHITE;
-      if (rem.until) canvas.fillRect(0, y, W, Q_ROW - 1, down ? rgb(190, 190, 196) : rgb(245, 245, 247));
-      else if (down) canvas.fillRect(0, y, W, Q_ROW, lighten(bg[constrain(y + Q_ROW / 2, 0, H - 1)], 0.16f));
-      if (!rem.until) canvas.drawFastHLine(M, y + Q_ROW - 1, W - 2 * M, C_TRACK);
-      if (rem.until) {
-        canvas.drawWideLine(cx - 7, cy, cx - 2, cy + 5, 1, ink);
-        canvas.drawWideLine(cx - 2, cy + 5, cx + 7, cy - 5, 1, ink);
-      } else {
-        canvas.fillRoundRect(cx - 6, cy - 6, 13, 13, 2, ink);
-      }
-      canvas.setTextDatum(top_left);
+      if (rem.until) canvas.fillRoundRect(M, y, W - 2 * M, Q_THUMB, 2, down ? rgb(190, 190, 196) : rgb(245, 245, 247));
+      else if (down) canvas.fillRoundRect(M, y, W - 2 * M, Q_THUMB, 2, lighten(bg[constrain(cy, 0, H - 1)], 0.16f));
+      art.pushRotateZoomWithAA(&canvas, M + Q_THUMB / 2.0f - 0.5f, cy - 0.5f, 0, float(Q_THUMB) / ART, float(Q_THUMB) / ART);
+      if (!rem.until) canvas.drawRoundRect(M, y, W - 2 * M, Q_THUMB, 2, C_TRACK);
+      int x = Q_TEXT_X;
+      canvas.drawWideLine(x + 1, cy, x + 14, cy, 1.2f, ink);
+      canvas.drawWideLine(x + 9, cy - 5, x + 14, cy, 1.2f, ink);
+      canvas.drawWideLine(x + 9, cy + 5, x + 14, cy, 1.2f, ink);
+      canvas.fillRoundRect(x + 28, cy - 6, 13, 13, 1, ink);
+      canvas.setTextDatum(middle_left);
       canvas.setFont(&fonts::lgfxJapanGothicP_16);
       canvas.setTextColor(ink);
-      canvas.drawString(rem.until ? TR("この曲で停止", "Stops after this song") : TR("この曲で止める", "Stop after this song"), Q_TEXT_X, y + (rem.until ? 5 : 13));
-      if (rem.until) {
-        canvas.setFont(&fonts::lgfxJapanGothicP_12);
-        canvas.setTextColor(rgb(85, 85, 92));
-        canvas.drawString(TR("押すと取り消す", "Tap to cancel"), Q_TEXT_X, y + 25);
-      }
+      canvas.drawString(TR("停止", "Stop"), x + 50, cy);
     }
     for (int i = first; i < count && i <= first + Q_ROWS + 1; i++) {
       String title, artist, art;
@@ -1155,6 +1152,7 @@ void drawQueue(const volumio::Now& n) {
       canvas.drawFastHLine(M, y + Q_ROW - 1, W - 2 * M, C_TRACK);
       int ty = y + (Q_ROW - Q_THUMB) / 2;
       if (!volumio::drawThumb(art, canvas, M, ty, Q_THUMB)) canvas.fillRect(M, ty, Q_THUMB, Q_THUMB, C_TRACK);
+      if (rem.until) canvas.fillRectAlpha(M, ty, Q_THUMB, Q_THUMB, 140, bg[constrain(ty + Q_THUMB / 2, 0, H - 1)]);
       canvas.setTextDatum(top_left);
       canvas.setFont(&fonts::lgfxJapanGothicP_16);
       canvas.setTextColor(rem.until ? C_ALBUM : C_WHITE);
@@ -1611,7 +1609,7 @@ void drawLyrics(const volumio::Now& n) {
     const char* a = lKind == volumio::Words::Wait   ? ""
                     : lKind == volumio::Words::Inst ? TR("インスト", "Instrumental")
                     : lKind == volumio::Words::None ? TR("歌詞なし", "No lyrics")
-                                                    : TR("歌詞を読み込めません", "Can't load lyrics");
+                                                    : TR("取得できません", "Can't load lyrics");
     if (lKind == volumio::Words::Wait) {     // 探している間は、回る輪だけ
       int d = (millis() / 3) % 360;
       canvas.fillArc(W / 2, L_MID, 10, 8, d, d + 270, C_SMALL);
@@ -3123,7 +3121,7 @@ void readInput(const volumio::Now& n) {
   // 再生位置：なぞっている間は指の所を出し、離したらそこへ飛ぶ
   if (pressed == H_SEEK && n.durationS) {
     if (t.isPressed()) {
-      float k = constrain((t.x - M) / float(W - 2 * M), 0.0f, 1.0f);
+      float k = constrain((t.x - M) / float(barWidth()), 0.0f, 1.0f);
       seekPreview = (int)(k * n.durationS);
     }
     if (t.wasReleased()) {
