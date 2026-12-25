@@ -5,6 +5,7 @@
 //   ジャケットの左の端をたたく＝前の曲、右の端＝次の曲、真ん中＝再生／一時停止（2回たたく＝いいね）
 //   曲名の所をたたく＝次に流れる曲
 //   左になぞる＝次の曲、右になぞる＝前の曲、下になぞる＝次に流れる曲とアルバムの一覧が上から降りてくる
+//   上になぞる＝歌詞（Glimpse が同じ家にあるとき。下になぞるか「戻る」で閉じる）
 //   （一覧の中では、左右になぞって「次の曲」「アルバム」を切り替え、左の赤い点か、その上の「戻る」の絵で閉じる）
 //   画面の下の細い帯の絵をさわっても、赤い点と同じく動く
 //   再生位置のバーを左右になぞる＝曲の途中へ（指を離した所から流す）
@@ -200,12 +201,14 @@ constexpr int PICK_H = 44, PICK_Y[2] = {ART_Y + ART - 2 * PICK_H - 8, ART_Y + AR
 constexpr int EDGE = 44;              // ジャケットの中での端の幅
 constexpr uint32_t MARK_MS = 4000;    // 触ってから、端の印を出しておく時間
 
+bool lDirty = true;                    // 歌詞の画面を描き直す
+
 // 一覧が上から降りてくる・上へ戻る（Sheet）、「次の曲」と「アルバム」が左右に入れ替わる（Tabs）。
 // 毎こま描き直すと遅いので、動かす前と後の画面を1枚ずつ描いておき、ずらして送るだけにする
 struct Slide {
-  enum Kind { None, Sheet, Tabs } kind = None;
+  enum Kind { None, Sheet, Tabs, Lyrics } kind = None;
   bool drag = false;                  // 指についている（false なら離したあとの動き）
-  float pos = 0, to = 0;              // Sheet は一覧の下の端の高さ、Tabs は動いた幅
+  float pos = 0, to = 0;              // Sheet は一覧の下の端の高さ、Tabs は動いた幅、Lyrics は歌詞が下から出ている高さ
   int shown = 0;                      // 画面に出ている pos
   int dir = 1;                        // Tabs：1 アルバムへ（左へ動く）・-1 次の曲へ
   uint32_t at = 0;
@@ -219,9 +222,11 @@ constexpr uint8_t HINT_TIMES = 4, HINT_KNOWN = 9;
 uint8_t hintCount = 0;                // 本体の記憶の hint
 uint32_t hintUntil = 0;
 bool hintDue = true;                  // 次に再生の画面が出たら知らせる
+uint8_t lyricHints = 0;               // 「▲ 歌詞」を出した回数（本体の記憶の hintL）
+bool hintLyrics = false;              // 今出しているのは「▲ 歌詞」
 
 // 次に流れる曲の一覧
-enum class View { Player, Queue, Settings };
+enum class View { Player, Queue, Lyrics, Settings };
 View view = View::Player;
 uint32_t queueTouchedAt = 0;          // 一覧を最後にさわった時刻
 int queuePressed = -1;                // 一覧で押している行（0〜）、帯の絵は Q_STRIP〜
@@ -337,7 +342,9 @@ struct Faces {
   const lgfx::IFont* f[FACES];             // 先のものから探す。f[0] はふつう本体の字
   int dy[FACES];
   int n;
+  float size;                              // f[0] のほかの字を何倍で描くか（24 の字のときだけ、16 の字を 1.5 倍）
 };
+
 
 // 字があるかは、毎こま何百回も調べるので、最近調べた結果を覚えておく
 bool hasGlyph(const lgfx::IFont* f, uint32_t cp) {
@@ -374,9 +381,10 @@ bool isHan(uint32_t cp) {
 // s を描くときに、字を探す順。かなが無く、日本語の字に無い漢字がある文字（「我的锅」など）は中国語とみて、
 // 1字だけ形が変わらないよう、efont を先頭にする（簡体字の efont に全部あればそれ、無ければ日本語の efont から）
 Faces facesFor(const lgfx::IFont* main, const String& s) {
-  Faces r = {{main}, {0}, 1};
+  Faces r = {{main}, {0}, 1, 1};
   bool small = main == &fonts::lgfxJapanGothicP_12, big = main == &fonts::lgfxJapanGothicP_20;
-  if (!small && !big && main != &fonts::lgfxJapanGothicP_16) return r;
+  if (main == &fonts::lgfxJapanGothicP_24) r.size = 1.5f;
+  if (!small && !big && r.size == 1 && main != &fonts::lgfxJapanGothicP_16) return r;
   const lgfx::IFont* more[FACES - 1] = {
       small ? &fonts::efontJA_12 : &fonts::efontJA_16, small ? &fonts::efontCN_12 : &fonts::efontCN_16,
       small ? &efontTwMore_12 : &efontTwMore_16, small ? &fonts::efontKR_12 : &fonts::efontKR_16};
@@ -400,7 +408,13 @@ Faces facesFor(const lgfx::IFont* main, const String& s) {
   return r;
 }
 
-// 文字を、同じ字の種類で描ける所ごとに分けて、順に渡す（each(切れ端, 字, 上下のずれ)）。
+// 今の字と、その倍率を替える（main でない字は、main が 24 のときだけ大きくする）
+void useFace(const lgfx::IFont* f, const lgfx::IFont* main, float size) {
+  canvas.setFont(f);
+  canvas.setTextSize(f == main ? 1 : size);
+}
+
+// 文字を、同じ字の種類で描ける所ごとに分けて、順に渡す（each(切れ端, 上下のずれ)。渡すときには、その字に替えてある）。
 // 英数字は本体の字。どの字にも無いものも本体の字に任せる
 template <typename F>
 void eachRun(const String& s, const lgfx::IFont* main, F each) {
@@ -408,6 +422,12 @@ void eachRun(const String& s, const lgfx::IFont* main, F each) {
   String run;
   const lgfx::IFont* cur = main;
   int curDy = 0;
+  auto flush = [&]() {
+    if (!run.length()) return;
+    useFace(cur, main, fs.size);
+    each(run, curDy);
+    run = "";
+  };
   for (const char* p = s.c_str(); *p;) {
     const char* from = p;
     uint32_t cp = nextChar(p);
@@ -419,39 +439,29 @@ void eachRun(const String& s, const lgfx::IFont* main, F each) {
       dy = fs.dy[i];
       break;
     }
-    if (f != cur && run.length()) {
-      each(run, cur, curDy);
-      run = "";
-    }
+    if (f != cur) flush();
     cur = f;
     curDy = dy;
     for (; from < p; from++) run += *from;
   }
-  if (run.length()) each(run, cur, curDy);
+  flush();
+  useFace(main, main, 1);
 }
 
 // 今の字（setFont で決めたもの）での幅。無い字は、代わりに描く字の幅で数える
 int textW(const String& s) {
-  const lgfx::IFont* main = canvas.getFont();
   int w = 0;
-  eachRun(s, main, [&](const String& r, const lgfx::IFont* f, int) {
-    canvas.setFont(f);
-    w += canvas.textWidth(r);
-  });
-  canvas.setFont(main);
+  eachRun(s, canvas.getFont(), [&](const String& r, int) { w += canvas.textWidth(r); });
   return w;
 }
 
 // 左上を (x, y) にして描く。無い字は、ある字の種類で描く
 void drawText(const String& s, int x, int y) {
-  const lgfx::IFont* main = canvas.getFont();
   canvas.setTextDatum(top_left);
-  eachRun(s, main, [&](const String& r, const lgfx::IFont* f, int dy) {
-    canvas.setFont(f);
+  eachRun(s, canvas.getFont(), [&](const String& r, int dy) {
     canvas.drawString(r, x, y + dy);
     x += canvas.textWidth(r);
   });
-  canvas.setFont(main);
 }
 
 // 入りきらない文字は、輪のように流す。1.8秒止まってから左へ流し、後ろに 40 空けて続けた頭が元の位置に来たら、また止まる
@@ -687,18 +697,29 @@ void drawCover() {
 void drawHint() {
   if (hintDue) {
     hintDue = false;
+    hintLyrics = false;
+    int cnt;
+    uint32_t ver;
+    volumio::Words k = volumio::lyrics(cnt, ver);
     if (hintCount < HINT_TIMES) {
       hintUntil = millis() + 4500;
       prefs.putUChar("hint", ++hintCount);
+    } else if (lyricHints < HINT_TIMES && (k == volumio::Words::Time || k == volumio::Words::Text)) {
+      hintLyrics = true;                     // 一覧を覚えたあとで、歌詞のある曲のときに
+      hintUntil = millis() + 4500;
+      prefs.putUChar("hintL", ++lyricHints);
+    } else if (lyricHints < HINT_TIMES && k == volumio::Words::Wait) {
+      hintDue = true;                        // 歌詞があるか分かってから決める
     }
   }
   if (millis() >= hintUntil) return;
-  const char* s = TR("次の曲・アルバム", "Up next, Albums");
+  const char* s = hintLyrics ? TR("歌詞", "Lyrics") : TR("次の曲・アルバム", "Up next, Albums");
   canvas.setFont(&fonts::lgfxJapanGothicP_12);
   canvas.setTextColor(C_WHITE);
   canvas.setTextDatum(top_left);
   int x = (W - (canvas.textWidth(s) + 14)) / 2;
-  canvas.fillTriangle(x, HEAD_Y + 3, x + 8, HEAD_Y + 3, x + 4, HEAD_Y + 9, C_WHITE);
+  if (hintLyrics) canvas.fillTriangle(x, HEAD_Y + 9, x + 8, HEAD_Y + 9, x + 4, HEAD_Y + 3, C_WHITE);
+  else canvas.fillTriangle(x, HEAD_Y + 3, x + 8, HEAD_Y + 3, x + 4, HEAD_Y + 9, C_WHITE);
   canvas.drawString(s, x + 14, HEAD_Y);
 }
 void knowHint() {                     // なぞって（曲名をたたいて）開けたら、もう知らせない
@@ -706,6 +727,12 @@ void knowHint() {                     // なぞって（曲名をたたいて）
   if (hintCount == HINT_KNOWN) return;
   hintCount = HINT_KNOWN;
   prefs.putUChar("hint", hintCount);
+}
+void knowLyricHint() {                // 上になぞって歌詞を開けたら、もう知らせない
+  hintUntil = 0;
+  if (lyricHints == HINT_KNOWN) return;
+  lyricHints = HINT_KNOWN;
+  prefs.putUChar("hintL", lyricHints);
 }
 
 void drawPlayer(const volumio::Now& n) {
@@ -989,6 +1016,16 @@ float approach(float pos, float to, uint32_t& at) {
   return fabsf(to - pos) < 1.5f ? to : pos;
 }
 
+// 一覧と歌詞の、下の細い帯（戻る・再生／一時停止・次の曲）
+void drawStrip(const volumio::Now& n) {
+  canvas.drawFastHLine(0, RULE_Y, W, lighten(bg[RULE_Y], 0.12f));
+  if (queuePressed >= Q_STRIP) canvas.fillCircle(ICON_X[queuePressed - Q_STRIP], ICON_Y, 14, lighten(bg[ICON_Y], 0.24f));
+  iconBack(ICON_X[0], ICON_Y, C_WHITE);
+  if (n.playing) iconPause(ICON_X[1], ICON_Y, C_WHITE);
+  else iconPlay(ICON_X[1], ICON_Y, C_WHITE);
+  iconNext(ICON_X[2], ICON_Y, C_WHITE);
+}
+
 void drawQueue(const volumio::Now& n) {
   marqueeActive = false;
   refreshQueue();
@@ -1145,12 +1182,7 @@ void drawQueue(const volumio::Now& n) {
   canvas.clearClipRect();
   if (nArts) volumio::wantThumbs(arts, nArts);
 
-  canvas.drawFastHLine(0, RULE_Y, W, lighten(bg[RULE_Y], 0.12f));
-  if (queuePressed >= Q_STRIP) canvas.fillCircle(ICON_X[queuePressed - Q_STRIP], ICON_Y, 14, lighten(bg[ICON_Y], 0.24f));
-  iconBack(ICON_X[0], ICON_Y, C_WHITE);
-  if (n.playing) iconPause(ICON_X[1], ICON_Y, C_WHITE);
-  else iconPlay(ICON_X[1], ICON_Y, C_WHITE);
-  iconNext(ICON_X[2], ICON_Y, C_WHITE);
+  drawStrip(n);
   drawToast();
 }
 
@@ -1238,6 +1270,10 @@ void slideTab(QTab t, const volumio::Now& n, bool drag) {
 // 動き終わった（途中で触られたときは、その場で終わらせる）
 void endSlide() {
   if (slide.kind == Slide::Sheet && slide.to == 0) closeQueue();
+  if (slide.kind == Slide::Lyrics) {
+    if (slide.to == 0) closeQueue();
+    lDirty = true;
+  }
   if (slide.kind == Slide::Tabs && slide.to == 0) {   // やめた：元の一覧に戻す
     setTab(slide.dir > 0 ? QTab::Next : QTab::Albums);
     qScroll = slideScroll;
@@ -1250,6 +1286,8 @@ void endSlide() {
 void readSlideInput() {
   const auto& t = M5.Touch.getDetail();
   float d = slide.kind == Slide::Tabs ? -slide.dir * (t.x - originX) : t.y - originY;
+  bool closing = slide.kind == Slide::Lyrics && slide.over == &spare;   // 歌詞を下へ戻している
+  if (slide.kind == Slide::Lyrics) d = closing ? H - d : -d;
   if (t.isPressed()) {
     slide.pos = constrain(d, 0.0f, float(slide.kind == Slide::Tabs ? W : H));
     slide.speed.feed(slide.pos);
@@ -1259,10 +1297,12 @@ void readSlideInput() {
   slide.at = millis();
   float v = slide.speed.v;
   int full = slide.kind == Slide::Tabs ? W : H;
-  slide.to = goes(slide.pos, v, full / 3) ? full : 0;
-  if (slide.to) {
+  if (closing) slide.to = goes(H - slide.pos, -v, full / 3) ? 0 : H;
+  else slide.to = goes(slide.pos, v, full / 3) ? full : 0;
+  if (closing ? !slide.to : slide.to) {
     buzz(30);
     if (slide.kind == Slide::Sheet) knowHint();
+    if (slide.kind == Slide::Lyrics) knowLyricHint();
   }
 }
 
@@ -1278,6 +1318,16 @@ void drawSlide(int sx, int sy) {
     }
     if (p < slide.shown) {
       M5.Display.setClipRect(0, p, W, slide.shown - p);
+      slide.under->pushSprite(sx, sy);
+    }
+  } else if (slide.kind == Slide::Lyrics) {
+    if (p > 0) {
+      M5.Display.setClipRect(0, H - p, W, p);
+      slide.over->pushSprite(sx, sy + H - p);
+      if (p < H) M5.Display.drawFastHLine(0, H - p, W, lighten(bg[RULE_Y], 0.3f));
+    }
+    if (p < slide.shown) {
+      M5.Display.setClipRect(0, H - slide.shown, W, slide.shown - p);
       slide.under->pushSprite(sx, sy);
     }
   } else {
@@ -1298,6 +1348,402 @@ void drawSlide(int sx, int sy) {
   M5.Display.clearClipRect();
   slide.shown = p;
   if (!slide.drag && slide.pos == slide.to) endSlide();
+}
+
+// ---------- 歌詞 ----------
+// 再生の画面を上になぞると、下から上がってくる（CM4Stack の画面と同じ）。戻るのは「戻る」か、下になぞる。
+// 時間つきの歌詞は、今の行を 24 の字で真ん中に、前後の行を 16 の字で薄く。行が替わるときだけ描き直す（0.3 秒ほど動く）。
+// 時間の無い歌詞は 16 の字で並べ、触るまでは曲の進みに合わせて少しずつ送る。触ったら、その曲の間は自分で送る
+constexpr int L_BOTTOM = RULE_Y - 2, L_MID = L_BOTTOM / 2, L_W = W - 2 * M;
+constexpr int L_BIG = 24, L_BIG_ROW = 32, L_SMALL_ROW = 22, L_GAP = 14;
+constexpr uint32_t L_MOVE_MS = 280;
+constexpr int L_ROWS = L_BOTTOM / L_SMALL_ROW, L_TOP = (L_BOTTOM - L_ROWS * L_SMALL_ROW) / 2;   // 時間の無い歌詞は 9 行ずつ見える
+std::vector<float> lTimes;            // 時間つきの行の始まり（秒）
+struct LRow {                         // 時間の無い歌詞の、画面での1行
+  uint16_t line;
+  uint16_t from, to;                  // その行の中の何バイト目から何バイト目まで（同じなら空の行）
+};
+std::vector<LRow> lRows;
+volumio::Words lKind = volumio::Words::Off;
+int lCount = 0, lNow = -1, lShown = -1;   // lNow は今の行、lShown は最後に描いた行
+uint32_t lVersion = 0, lMovedAt = 0;
+int lFrom = 0;                        // 動き始めのずれ（点）
+float lScroll = 0, lGoal = 0, lScrollStart = 0,   // lGoal は止まる所（いつも行の頭）
+      lVel = 0, lLast = 0;
+uint32_t lVelAt = 0, lLastAt = 0, lGoalAt = 0;
+bool lTouched = false, lDragging = false;
+
+// 幅 maxW に収まる所で切り分ける（each(始まり, 終わり) はバイト）。空白と句読点の後ろを先に選び、1行目と2行目の長さをそろえる。
+// 英語などは単語の途中で切らず、「、」「っ」などは行の頭に置かない
+template <typename F>
+void wrapText(const String& s, int maxW, F each) {
+  struct Cut {
+    uint16_t at;
+    int w;
+    int16_t good;                      // 切りやすさ（点。大きいほど、長さがそろわなくてもここで切る）
+  };
+  std::vector<Cut> cuts;
+  const lgfx::IFont* main = canvas.getFont();
+  Faces fs = facesFor(main, s);
+  static const char* kNoHead = "、。，．,.!?！？）)」』】〕》〉]}…‥ー〜～・:;：；ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ々ゝゞ";
+  int w = 0;
+  uint32_t prev = 0;
+  bool noTail = false;                 // すぐ前が「（」などで、ここでは切れない
+  for (const char* p = s.c_str(); *p;) {
+    const char* from = p;
+    uint32_t cp = nextChar(p);
+    char one[5] = {0};
+    memcpy(one, from, min<int>(p - from, 4));
+    bool word = cp > 0x20 && cp < 0x2E80, wordPrev = prev > 0x20 && prev < 0x2E80;
+    bool space = prev == 0x20 || prev == 0x3000;
+    if (prev && !noTail && cp != 0x20 && cp != 0x3000 && (space || (!strstr(kNoHead, one) && !(word && wordPrev)))) {
+      bool stop = prev == 0x3001 || prev == 0x3002 || prev == 0xFF0C || prev == 0xFF01 || prev == 0xFF1F;
+      bool open = strstr("（(「『", one) != nullptr;
+      bool phrase = prev >= 0x3041 && prev <= 0x309F && (isHan(cp) || (cp >= 0x30A1 && cp <= 0x30FA));   // 「を」の後ろの漢字など、言葉の頭
+      cuts.push_back({(uint16_t)(from - s.c_str()), w, (int16_t)(space ? 140 : stop || open ? 100 : phrase ? 50 : 0)});
+    }
+    const lgfx::IFont* f = main;
+    for (int i = 0; cp >= 0x80 && i < fs.n; i++)
+      if (hasGlyph(fs.f[i], cp)) {
+        f = fs.f[i];
+        break;
+      }
+    useFace(f, main, fs.size);
+    w += canvas.textWidth(one);
+    noTail = strstr("（(「『【〔《〈[{", one) != nullptr;
+    prev = cp;
+  }
+  useFace(main, main, 1);
+  int start = 0, startW = 0, len = s.length();
+  size_t k = 0;
+  while (w - startW > maxW) {
+    int rest = w - startW, rows = (rest + maxW - 1) / maxW, best = -1, bestCost = 1 << 30;
+    for (size_t i = k; i < cuts.size() && cuts[i].w - startW <= maxW; i++) {
+      if (cuts[i].at <= start) continue;
+      int cost = abs(cuts[i].w - startW - rest / rows) - cuts[i].good;
+      if (w - cuts[i].w > (rows - 1) * maxW) cost += 1000;   // 行が1つ増えてしまう切り方は、ほかに無いときだけ
+      if (cost < bestCost) bestCost = cost, best = i;
+    }
+    if (best < 0) break;                 // 切れる所が無い（とても長い単語など）。はみ出た分は見えない
+    each(start, (int)cuts[best].at);
+    start = cuts[best].at;
+    startW = cuts[best].w;
+    k = best + 1;
+  }
+  each(start, len);
+}
+
+uint16_t blend(uint16_t a, uint16_t b, float k) {   // a から b へ k（0〜1）
+  uint8_t ar, ag, ab, br, bgr, bb;
+  rgbOf(a, ar, ag, ab);
+  rgbOf(b, br, bgr, bb);
+  return rgb(ar + (br - ar) * k, ag + (bgr - ag) * k, ab + (bb - ab) * k);
+}
+
+// 1つの行（切り分けたものを、それぞれ左右の真ん中に）を top から描く。draw が false なら高さだけ返す
+int lyricBlock(const String& text, const lgfx::IFont* font, int rowH, int top, uint16_t color, bool draw) {
+  int y = top;
+  canvas.setFont(font);
+  wrapText(text, L_W, [&](int a, int b) {
+    if (draw && y > -rowH && y < L_BOTTOM) {
+      String part = text.substring(a, b);
+      part.trim();
+      canvas.setTextColor(color);
+      drawText(part, (W - textW(part)) / 2, y + (rowH - canvas.fontHeight()) / 2);
+    }
+    y += rowH;
+  });
+  return y - top;
+}
+
+// 作業の側の歌詞が替わっていたら、写しを作り直す
+void refreshLyrics() {
+  int n;
+  uint32_t v;
+  volumio::Words k = volumio::lyrics(n, v);
+  if (v == lVersion) return;
+  lVersion = v;
+  lKind = k;
+  lCount = n;
+  lNow = lShown = -1;
+  lScroll = lGoal = lVel = 0;
+  lTouched = lDragging = false;
+  lFrom = 0;
+  lDirty = true;
+  lTimes.clear();
+  lRows.clear();
+  if (k != volumio::Words::Time && k != volumio::Words::Text) return;
+  float at;
+  String s;
+  canvas.setFont(&fonts::lgfxJapanGothicP_16);
+  for (int i = 0; i < n && volumio::lyricAt(i, at, s); i++) {
+    if (k == volumio::Words::Time) lTimes.push_back(at);
+    else wrapText(s, L_W, [&](int a, int b) { lRows.push_back({(uint16_t)i, (uint16_t)a, (uint16_t)b}); });
+  }
+}
+
+float secondsNow(const volumio::Now& n) {
+  float pos = n.seekMs / 1000.0f;
+  if (n.playing) pos += (millis() - n.fetchedAt) / 1000.0f;
+  return n.durationS ? min(pos, (float)n.durationS) : pos;
+}
+
+float lyricMax() { return max(0, ((int)lRows.size() - L_ROWS) * L_SMALL_ROW); }
+
+// 今の行を進める。描き直しが要るなら true
+bool stepLyricView(const volumio::Now& n) {
+  refreshLyrics();
+  if (lKind == volumio::Words::Time && lTimes.size()) {
+    int k = std::upper_bound(lTimes.begin(), lTimes.end(), secondsNow(n)) - lTimes.begin() - 1;
+    lNow = max(0, k);                      // 歌い出しの前は、最初の行を出しておく
+    if (lNow != lShown) lDirty = true;
+  } else if (lKind == volumio::Words::Text && !lDragging && lVel == 0) {
+    if (!lTouched && n.durationS) {          // 触るまでは、曲の進みに合わせて1行ずつ送る
+      float want = constrain(((int)(secondsNow(n) / n.durationS * lRows.size()) - L_ROWS / 2) * L_SMALL_ROW, 0.0f, lyricMax());
+      if (want != lGoal) {
+        lGoal = want;
+        lGoalAt = millis();
+      }
+    }
+    if (lScroll != lGoal) {
+      lScroll = approach(lScroll, lGoal, lGoalAt);
+      lDirty = true;
+    }
+  }
+  return lDirty || lDragging || lVel != 0 || millis() - lMovedAt < L_MOVE_MS + 60;
+}
+
+void drawLyrics(const volumio::Now& n) {
+  marqueeActive = false;
+  uint32_t t0 = millis();
+  static uint32_t timed = 0;
+  stepLyricView(n);
+  lDirty = false;
+  for (int y = 0; y < H; y++) canvas.drawFastHLine(0, y, W, bg[y]);
+  canvas.setClipRect(0, 0, W, L_BOTTOM);
+  if (lKind == volumio::Words::Time && lTimes.size()) {
+    float at;
+    String s;
+    auto line = [&](int i, const lgfx::IFont* f, int rowH, int top, uint16_t c, bool draw) {
+      if (!volumio::lyricAt(i, at, s)) return 0;
+      s.trim();
+      return lyricBlock(s.length() ? s : String("♪"), f, rowH, top, c, draw);
+    };
+    const lgfx::IFont *big = &fonts::lgfxJapanGothicP_24, *small = &fonts::lgfxJapanGothicP_16;
+    int h = line(lNow, big, L_BIG_ROW, 0, 0, false);
+    if (h > L_BIG_ROW * 4) big = &fonts::lgfxJapanGothicP_20, h = line(lNow, big, L_BIG_ROW, 0, 0, false);   // とても長い行だけ小さく
+    if (lNow != lShown) {                    // 次の行へ進んだときだけ、下から上がってくる（再生位置を飛ばしたときは動かさない）
+      bool next = lShown >= 0 && lNow == lShown + 1;
+      lFrom = next ? h / 2 + L_GAP + L_SMALL_ROW / 2 : 0;
+      lMovedAt = next ? millis() : 0;
+      lShown = lNow;
+    }
+    float k = lMovedAt ? min(1.0f, (millis() - lMovedAt) / (float)L_MOVE_MS) : 1;
+    float ease = 1 - (1 - k) * (1 - k) * (1 - k);
+    if (k >= 1) lMovedAt = 0;
+    int off = lFrom * (1 - ease), top = L_MID - h / 2 + off;
+    // 前後の行は、動き終わったときに丸ごと入るものだけを出す（途中で切れた行は出さない）
+    auto dim = [&](int y, float a) { return blend(bg[constrain(y, 0, H - 1)], C_WHITE, a); };
+    line(lNow, big, L_BIG_ROW, top, dim(L_MID, 0.5f + 0.5f * ease), true);
+    int y = top + h + L_GAP;
+    for (int i = lNow + 1, d = 0; i < lCount; i++, d++) {
+      int hh = line(i, small, L_SMALL_ROW, 0, 0, false);
+      if (y - off + hh > L_BOTTOM) break;
+      line(i, small, L_SMALL_ROW, y, dim(y, d ? 0.32f : 0.5f), true);
+      y += hh + L_GAP;
+    }
+    y = top - L_GAP;
+    for (int i = lNow - 1, d = 0; i >= 0; i--, d++) {
+      int hh = line(i, small, L_SMALL_ROW, 0, 0, false);
+      if (y - off - hh < 0) break;
+      line(i, small, L_SMALL_ROW, y - hh, dim(y - hh / 2, d ? 0.32f : 1.0f - 0.5f * ease), true);
+      y -= hh + L_GAP;
+    }
+  } else if (lKind == volumio::Words::Text && lRows.size()) {
+    canvas.setFont(&fonts::lgfxJapanGothicP_16);
+    canvas.setClipRect(0, L_TOP, W, L_ROWS * L_SMALL_ROW);   // 止まっているときに、下の行が半分だけ見えないように
+    int first = (int)lScroll / L_SMALL_ROW, had = -1;
+    float at;
+    String s;
+    for (int i = first; i < (int)lRows.size(); i++) {
+      int y = L_TOP + i * L_SMALL_ROW - (int)lScroll;
+      if (y >= L_BOTTOM) break;
+      const LRow& r = lRows[i];
+      if (r.line != had && !volumio::lyricAt(had = r.line, at, s)) break;
+      if (r.from == r.to) continue;
+      String part = s.substring(r.from, r.to);
+      part.trim();
+      canvas.setTextColor(C_WHITE);
+      drawText(part, (W - textW(part)) / 2, y + (L_SMALL_ROW - canvas.fontHeight()) / 2);
+    }
+    canvas.setClipRect(0, 0, W, L_BOTTOM);
+    if (lyricMax() > 0) {                    // 一覧と同じ、右の端の細い棒
+      int track = L_BOTTOM - 8, bar = max(16, (int)(track * L_BOTTOM / (lyricMax() + L_BOTTOM)));
+      canvas.fillRoundRect(W - 5, 4 + (int)((track - bar) * constrain(lScroll / lyricMax(), 0.0f, 1.0f)), 3, bar, 1, C_SMALL);
+    }
+  } else {
+    const char* a = lKind == volumio::Words::Wait   ? TR("歌詞を探しています", "Looking for lyrics")
+                    : lKind == volumio::Words::Inst ? TR("歌の無い曲", "Instrumental")
+                    : lKind == volumio::Words::None ? TR("歌詞は見つかりません", "No lyrics found")
+                                                    : TR("歌詞を取りに行けません", "Can't get lyrics");
+    canvas.setFont(&fonts::lgfxJapanGothicP_16);
+    canvas.setTextColor(C_WHITE);
+    canvas.setTextDatum(middle_center);
+    canvas.drawString(a, W / 2, L_MID);
+  }
+  canvas.clearClipRect();
+  peekTouch();
+  drawStrip(n);
+  drawToast();
+  if (timed != lVersion) {                  // 曲ごとに1回だけ、描くのにかかった時間を記録に出す
+    timed = lVersion;
+    Serial.printf("[encore] 歌詞の画面を描くのに %u ms\n", (unsigned)(millis() - t0));
+  }
+}
+
+// 歌詞を下から上げる。drag なら指についてくる
+void lyricsOpen(const volumio::Now& n) {
+  const auto& t = M5.Touch.getDetail();
+  bool kept = keepFrame();
+  slide.speed.start(originY - t.y, originY - t.y, pressAt);
+  view = View::Lyrics;
+  queuePressed = -1;
+  lDragging = false;
+  lVel = 0;
+  lMovedAt = 0;
+  refreshLyrics();
+  lShown = -1;
+  stepLyricView(n);
+  lScroll = lGoal;
+  if (!kept) return;
+  drawLyrics(n);
+  slide.over = &canvas;
+  slide.under = &spare;
+  startSlide(Slide::Lyrics, 0, H, t.isPressed());
+  if (!slide.drag) slide.to = H;
+}
+
+// 歌詞を下へ戻す
+void lyricsClose(const volumio::Now& n, bool drag) {
+  const auto& t = M5.Touch.getDetail();
+  queuePressed = -1;
+  if (!keepFrame()) {
+    view = View::Player;
+    return;
+  }
+  drawPlayer(n);
+  slide.over = &spare;
+  slide.under = &canvas;
+  slide.speed.start(H - (t.y - originY), originY - t.y, drag ? pressAt : 0);
+  startSlide(Slide::Lyrics, H, 0, drag);
+}
+
+// 送り終わったら、近いほうの行の頭で止める
+void settleLyrics() {
+  lGoal = constrain(roundf(lScroll / L_SMALL_ROW) * L_SMALL_ROW, 0.0f, lyricMax());
+  lGoalAt = millis();
+}
+
+void readLyricsInput(const volumio::Now& n) {
+  bool a = dotClicked(M5.BtnA), b = dotClicked(M5.BtnB), c = dotClicked(M5.BtnC);
+  const auto& t = M5.Touch.getDetail();
+  auto act = [&](int k) {                  // 戻る・再生／一時停止・次の曲（一覧と同じ）
+    if (k && !n.reachable) {
+      buzz(140);
+      showToast(TR("Volumio に届きません", "Can't reach Volumio"));
+      return;
+    }
+    buzz(40);
+    if (k == 0) lyricsClose(n, false);
+    if (k == 1) volumio::togglePlay();
+    if (k == 2) volumio::next();
+  };
+  if (a || b || c) {
+    if (wake()) act(a ? 0 : b ? 1 : 2);
+    return;
+  }
+  bool text = lKind == volumio::Words::Text && lyricMax() > 0;
+  // 描いている間に触れて離した（M5Unified からは見えなかった）もの
+  if (quickOnly(t)) {
+    int x = quick.x, y = quick.y, dy = quick.ly - y, dx = quick.lx - x;
+    quick.seen = false;
+    if (!wake()) return;
+    if (max(abs(dx), abs(dy)) < DRAG_PX) {
+      if (y >= RULE_Y) act(constrain(x * 3 / W, 0, 2));
+    } else if (y < RULE_Y && abs(dy) > abs(dx)) {
+      if (text && !(dy > 0 && lScroll <= 0)) {
+        lTouched = true;
+        lVel = -dy / float(max<uint32_t>(millis() - pressAt, 30));
+        lVelAt = millis();
+      } else if (dy > 0) {
+        lyricsClose(n, false);
+      }
+    }
+    return;
+  }
+  if (t.wasPressed()) {
+    bool awake = originY >= H || wake();
+    gestureOk = awake && originY < RULE_Y;   // 下の帯からは、なぞる操作にしない
+    queuePressed = awake && originY < H && originY >= RULE_Y ? Q_STRIP + constrain(originX * 3 / W, 0, 2) : -1;
+    pressAt = millis();
+    if (lVel != 0) settleLyrics();
+    lVel = 0;
+    lDirty = true;
+  }
+  int dx = t.x - originX, dy = t.y - originY;
+  if (t.isPressed() && gestureOk && max(abs(dx), abs(dy)) >= DRAG_PX) {
+    gestureOk = false;
+    if (abs(dy) > abs(dx)) {
+      if (text && !(dy > 0 && lScroll <= 0)) {
+        lDragging = lTouched = true;
+        lScrollStart = lScroll;
+        lLast = lScroll;
+        lLastAt = millis();
+      } else if (dy > 0) {
+        lyricsClose(n, true);
+        return;
+      }
+    }
+  }
+  if (lDragging && t.isPressed()) {
+    lScroll = constrain(lScrollStart - dy, 0.0f, lyricMax());
+    uint32_t now = millis();
+    if (now - lLastAt >= 15) {
+      lVel = 0.7f * (lScroll - lLast) / (now - lLastAt) + 0.3f * lVel;
+      lLast = lScroll;
+      lLastAt = now;
+    }
+  }
+  if (t.wasReleased()) {
+    lDirty = true;
+    if (lDragging) {
+      lDragging = false;
+      if (millis() - lLastAt > 120 || fabsf(lVel) < 0.03f) lVel = 0;
+      lVelAt = millis();
+      if (lVel == 0) settleLyrics();
+    } else if (gestureOk && sweptUnseen(DRAG_PX)) {   // 描いている間に素早くなぞって離した
+      int qy = quick.ly - originY;
+      if (qy > abs(quick.lx - originX) && (!text || lScroll <= 0)) lyricsClose(n, false);
+    } else if (queuePressed >= Q_STRIP) {
+      int h = queuePressed;
+      queuePressed = -1;
+      if (t.y >= RULE_Y && constrain(t.x * 3 / W, 0, 2) == h - Q_STRIP) act(h - Q_STRIP);
+    }
+    gestureOk = false;
+    queuePressed = -1;
+  }
+}
+
+// 勢いで送る（指を離したあと）
+void coastLyrics() {
+  if (lDragging || lVel == 0) return;
+  uint32_t now = millis(), dt = min<uint32_t>(now - lVelAt, 100);
+  lVelAt = now;
+  lScroll = constrain(lScroll + lVel * dt, 0.0f, lyricMax());
+  lVel *= powf(0.998f, dt);
+  if (fabsf(lVel) < 0.03f || lScroll <= 0 || lScroll >= lyricMax()) lVel = 0;
+  if (lVel == 0) settleLyrics();
+  lDirty = true;
 }
 
 // ---------- 左右になぞる曲送り ----------
@@ -2292,10 +2738,18 @@ void openByTap(const volumio::Now& n) {
   slideOpen(n, false);
 }
 
+// 上になぞって歌詞を開けるか。受け取れる相手（Glimpse）がいないときと、曲が無いときは、前と同じで何も起きない
+bool canLyrics(const volumio::Now& n) {
+  int cnt;
+  uint32_t ver;
+  return n.reachable && n.title.length() && volumio::lyrics(cnt, ver) != volumio::Words::Off;
+}
+
 // 画面を描いている間に始まって終わった、素早いなぞり
 void quickSwipe(int dx, int dy, const volumio::Now& n) {
   if (abs(dy) >= abs(dx)) {
     if (dy > 0) openByTap(n);
+    else if (canLyrics(n)) lyricsOpen(n);
     return;
   }
   if (!n.reachable) {
@@ -2346,6 +2800,10 @@ void readInput(const volumio::Now& n) {
   }
   if (view == View::Queue) {
     readQueueInput(n);
+    return;
+  }
+  if (view == View::Lyrics) {
+    readLyricsInput(n);
     return;
   }
   if (view == View::Settings) {
@@ -2453,6 +2911,9 @@ void readInput(const volumio::Now& n) {
         startCover(dx < 0 ? 1 : -1, dx, n);
       } else if (dy > 0) {
         slideOpen(n, true);
+        return;
+      } else if (canLyrics(n)) {
+        lyricsOpen(n);
         return;
       }
     }
@@ -2615,6 +3076,7 @@ void setup() {
   // 無いキーを読むと記録にエラーが出るので、あるときだけ読む
   i18n::en = prefs.isKey("lang") && prefs.getUChar("lang") == 1;
   hintCount = prefs.isKey("hint") ? prefs.getUChar("hint") : 0;
+  lyricHints = prefs.isKey("hintL") ? prefs.getUChar("hintL") : 0;
   ledsOn = !prefs.isKey("led") || prefs.getUChar("led") == 1;
   if (ledsOn) {
     leds.begin();
@@ -2715,11 +3177,13 @@ void loop() {
   // 一覧は、時間がたっても勝手には戻さない（左の赤い点か帯の「戻る」で戻る）
 
   // 触らないと暗くし、電池のときは消す（USB につないでいる間は消さない）
+  // 歌詞を見ている間は、触らなくても暗くしない（電池のときの 10 分で消すのは同じ）
+  bool reading = view == View::Lyrics && n.playing && (lKind == volumio::Words::Time || lKind == volumio::Words::Text);
   if (screen != Screen::Off) {
     uint32_t idle = t - lastInput;
     if (!onUsb && idle > OFF_MS) setScreen(Screen::Off);
     else if (onUsb && !n.playing && idle > OFF_MS_USB_PAUSED) setScreen(Screen::Off);
-    else if (idle > (onUsb ? DIM_MS_USB : DIM_MS) && screen == Screen::On) setScreen(Screen::Dim);
+    else if (!reading && idle > (onUsb ? DIM_MS_USB : DIM_MS) && screen == Screen::On) setScreen(Screen::Dim);
   }
 
   // メモリの様子（15秒ごと。止まる原因を探すため）
@@ -2741,7 +3205,7 @@ void loop() {
   // 画面（動きがある間は 25 こま／秒、止まっているときは 2 こま／秒）
   static uint32_t frameAt = 0;
   bool moving = t < toastUntil || volumio::busy() || !n.reachable || marqueeActive || pressed != H_NONE || scrubDir || t < flashUntil ||
-                view != View::Player;
+                view == View::Queue || view == View::Settings;
   bool scrolling = view == View::Queue && (qDragging || qPulled || qVel != 0);
   // 曲名が流れているだけのときは 20 こま／秒で十分（1 こまに 2 点ほど進む）。描く回数を減らして電池と動きの余裕を作る
   bool onlyText = view == View::Player && marqueeActive && t >= toastUntil && !volumio::busy() && n.reachable &&
@@ -2749,7 +3213,12 @@ void loop() {
   // 一覧やジャケットが動いている間は、送れるだけ速く。動く所だけを送るので、全部を描き直すより速い
   bool sliding = slide.kind != Slide::None;
   if (cover.phase == Cover::Wait) stepCover(n);
-  uint32_t every = sliding || coverMoving() ? 15 : scrolling ? 30 : onlyText ? 50 : moving ? 40 : 500;   // 一覧をなぞっている間は、こまを少し増やす
+  // 歌詞は、行が替わるときと触ったときだけ描く。行が替わったら、待たずにすぐ
+  bool words = view == View::Lyrics && n.reachable && !sliding;
+  if (words) coastLyrics();
+  if (words && stepLyricView(n)) moving = true;
+  if (words && lNow != lShown) frameAt = 0;
+  uint32_t every = sliding || coverMoving() ? 15 : words && moving ? 25 : scrolling ? 30 : onlyText ? 50 : moving ? 40 : 500;   // 一覧をなぞっている間は、こまを少し増やす
   if (screen != Screen::Off && t - frameAt >= every) {
     frameAt = t;
     // 焼き付き対策：同じ所に同じ絵が出続けないよう、画面全体を 1 点ずつ円を描くようにずらす。
@@ -2770,6 +3239,7 @@ void loop() {
     }
     if (view == View::Settings) drawSettings();
     else if (n.reachable && view == View::Queue) drawQueue(n);
+    else if (n.reachable && view == View::Lyrics) drawLyrics(n);
     else if (n.reachable) drawPlayer(n);
     else
       drawFull(false, TR("Volumio を探しています", "Looking for Volumio"), TR("Core2 と同じ Wi-Fi につながった", "It needs to be on the same"),

@@ -9,6 +9,7 @@ An unofficial touch remote for [Volumio](https://volumio.com/) that runs on the 
 - **Tap** the left / right edge of the cover for previous / next, the middle to play / pause; **double‑tap** the middle to like. The ‹ › marks show beside the cover for 4 seconds after a touch
 - When no song is selected, or nothing is queued next, two buttons appear: **Play a mix** and **Pick an album**
 - **Swipe** left / right to skip, **swipe down** (or tap the title) for Up next; swipe left there for Albums, ← to close
+- **Swipe up** for lyrics: the current line is highlighted and follows the song (only with a lyrics provider, see [Lyrics](#lyrics))
 - **Hold** ◀◀ / ▶▶ to rewind / fast‑forward
 - **Hold** the middle button to open or close Settings (Wi‑Fi, Volumio, language, LED)
 
@@ -28,6 +29,18 @@ pio run -t upload
 ```
 
 Then choose your Wi‑Fi on the Core2's screen. Volumio is found automatically.
+
+## Lyrics
+
+Volumio has no lyrics API, so this needs a separate lyrics provider running on the same machine as Volumio (not included here). Without one, swiping up does nothing and everything else works the same.
+
+The remote reads the current song's lyrics from `http://<volumio>:4780/api/lyrics` in this form:
+
+```json
+{"title": "Song", "uri": "same uri as Volumio's getState", "kind": "time", "list": [{"t": 1.2, "s": "First line"}, {"t": 4, "s": ""}]}
+```
+
+`kind` is `time` (synced, `t` in seconds), `text` (not synced), `inst` (instrumental), `none` (not found), `wait` (still searching) or `fail` (couldn't fetch). An empty `s` is an interlude.
 
 ## Notes
 

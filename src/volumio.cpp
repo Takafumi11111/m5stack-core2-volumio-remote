@@ -108,6 +108,24 @@ uint32_t albumsAt_ = 0;
 uint32_t albumsVersion_ = 0;           // アルバムの一覧が新しくなるたびに増える
 bool albumsFailed_ = false;
 
+// 今の曲の歌詞（錠をかけて読み書き）。文字は PSRAM に「行\0行\0」と並べる
+struct LyricLine {
+  float at;
+  uint32_t ofs;
+};
+constexpr size_t kLyricMax = 600, kLyricBytes = 64 * 1024;
+constexpr int kLyricsPort = 4780;      // Glimpse の窓口
+Words lyricKind_ = Words::Off;
+LyricLine* lyricLines_ = nullptr;
+char* lyricText_ = nullptr;
+int lyricN_ = 0;
+uint32_t lyricVersion_ = 0;
+String lyricSong_;                     // どの曲の歌詞か（作業のタスクだけが使う）
+bool lyricHost_ = false;               // Glimpse がいると分かっている
+uint32_t lyricRetryAt_ = 0;            // 次に聞きに行く時刻（0 なら曲が替わるまで聞かない）
+int lyricTries_ = 0;
+volatile bool lyricReset_ = false;    // 使う Volumio を替えたので、はじめから聞き直す
+
 JsonDocument undo_(&psram);            // おまかせの前の並び {"list": [...], "index": n}
 bool undoValid_ = false;
 
@@ -310,10 +328,11 @@ struct SlowReader {
   uint32_t timeoutMs;
   uint32_t last, start;
   size_t count;
+  size_t limit = SIZE_MAX;             // これより大きい返事は、途中でやめる
   SlowReader(WiFiClient* stream, uint32_t timeout)
       : s(stream), timeoutMs(timeout), last(millis()), start(millis()), count(0) {}
   int read() {
-    if (millis() - start > kReadLimitMs) return -1;
+    if (count >= limit || millis() - start > kReadLimitMs) return -1;
     while (s->available() <= 0) {
       if (!s->connected() || millis() - last > timeoutMs) return -1;
       delay(1);
@@ -325,7 +344,7 @@ struct SlowReader {
   size_t readBytes(char* buf, size_t n) {
     size_t got = 0;
     while (got < n) {
-      if (millis() - start > kReadLimitMs) break;
+      if (count >= limit || millis() - start > kReadLimitMs) break;
       int a = s->available();
       if (a <= 0) {
         int c = read();
@@ -344,24 +363,33 @@ struct SlowReader {
 
 size_t lastJsonBytes_ = 0;             // 直前に読んだ返事の大きさ（記録用）
 
-bool getJson(const String& path, JsonDocument& doc, JsonDocument* filter, uint32_t timeoutMs) {
+int lastCode_ = 0;                     // 直前の返事の番号（200・404 など。届かなければ負の数）
+
+bool getJsonUrl(const String& url, JsonDocument& doc, JsonDocument* filter, uint32_t timeoutMs, uint32_t connectMs = 3000,
+                size_t limit = SIZE_MAX) {
   WiFiClient client;
   HTTPClient http;
   http.useHTTP10(true);          // 分割された返事（chunked）の区切りが混ざらないように
-  http.setConnectTimeout(3000);
+  http.setConnectTimeout(connectMs);
   http.setTimeout(timeoutMs);
-  if (!http.begin(client, baseUrl() + path)) return false;
-  int code = http.GET();
+  lastCode_ = -1;
+  if (!http.begin(client, url)) return false;
+  int code = lastCode_ = http.GET();
   if (code != 200) {
     http.end();
     return false;
   }
   SlowReader r(http.getStreamPtr(), timeoutMs);
+  r.limit = limit;
   DeserializationError err = filter ? deserializeJson(doc, r, DeserializationOption::Filter(*filter))
                                     : deserializeJson(doc, r);
   lastJsonBytes_ = r.count;
   http.end();
   return !err;
+}
+
+bool getJson(const String& path, JsonDocument& doc, JsonDocument* filter, uint32_t timeoutMs) {
+  return getJsonUrl(baseUrl() + path, doc, filter, timeoutMs);
 }
 
 bool postJson(const String& path, const String& body, uint32_t timeoutMs = 8000) {
@@ -1609,6 +1637,116 @@ void doQueue() {
   }
 }
 
+// ---------- 歌詞 ----------
+// 中身を入れ替える（list が空なら、様子だけ）
+void setLyrics(Words kind, JsonArray list = JsonArray()) {
+  LyricLine* lines = nullptr;
+  char* text = nullptr;
+  int n = 0;
+  if (list.size()) {
+    size_t bytes = 0, count = 0;
+    for (JsonObject o : list) {
+      size_t len = strlen(o["s"] | "") + 1;
+      if (count == kLyricMax || bytes + len > kLyricBytes) break;
+      bytes += len;
+      count++;
+    }
+    lines = (LyricLine*)heap_caps_malloc(sizeof(LyricLine) * count, MALLOC_CAP_SPIRAM);
+    text = (char*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+    if (lines && text) {
+      uint32_t ofs = 0;
+      for (JsonObject o : list) {
+        if (n == (int)count) break;
+        const char* s = o["s"] | "";
+        lines[n++] = {o["t"] | 0.0f, ofs};
+        strcpy(text + ofs, s);
+        ofs += strlen(s) + 1;
+      }
+    } else {
+      heap_caps_free(lines);
+      heap_caps_free(text);
+      lines = nullptr;
+      text = nullptr;
+      kind = Words::Fail;
+    }
+  }
+  Lock l;
+  std::swap(lyricLines_, lines);
+  std::swap(lyricText_, text);
+  heap_caps_free(lines);
+  heap_caps_free(text);
+  lyricN_ = n;
+  lyricKind_ = kind;
+  lyricVersion_++;
+}
+
+// 様子を取るたびに呼ぶ。曲が替わったら聞きに行き、まだ探している間は少しずつ間を空けて聞き直す
+void stepLyrics() {
+  if (slow_ || !base_.length()) return;     // 画面が消えている間は聞かない（ついたら聞く）
+  String title, uri;
+  uint32_t songLen;
+  {
+    Lock l;
+    if (!now_.reachable) return;
+    title = now_.title;
+    uri = now_.uri;
+    songLen = now_.durationS;
+  }
+  if (lyricReset_) {
+    lyricReset_ = false;
+    lyricHost_ = false;
+    lyricRetryAt_ = 0;
+    lyricSong_ = "";
+    setLyrics(Words::Off);
+  }
+  String song = title + "\n" + uri;
+  uint32_t t = millis();
+  bool fresh = song != lyricSong_;
+  if (!fresh && !(lyricRetryAt_ && (int32_t)(t - lyricRetryAt_) >= 0)) return;
+  if (fresh && !lyricHost_ && lyricRetryAt_ && (int32_t)(t - lyricRetryAt_) < 0) return;   // 相手がいないときは、曲ごとには聞かない
+  if (fresh) {
+    lyricSong_ = song;
+    lyricTries_ = 0;
+    if (lyricHost_) setLyrics(title.length() ? Words::Wait : Words::None);
+  }
+  lyricRetryAt_ = 0;
+  if (!title.length()) return;
+  JsonDocument d(&psram);
+  if (!getJsonUrl(baseUrl() + ":" + kLyricsPort + "/api/lyrics", d, nullptr, 3000, 1500, 256 * 1024)) {
+    // 403・404 は、窓口の無い版か、ほかの Volumio を映している。前はいたのに届かないだけなら、いなくなったとはみなさない
+    bool closed = lastCode_ == 403 || lastCode_ == 404;
+    if (lyricHost_ && !closed) {
+      setLyrics(Words::Fail);
+      lyricRetryAt_ = millis() + 30000;
+      return;
+    }
+    if (lyricHost_) setLyrics(Words::Off);
+    lyricHost_ = false;
+    lyricRetryAt_ = millis() + (closed ? 300000 : 120000);   // 数分ごとに、いるかを見る
+    return;
+  }
+  if (!lyricHost_) Serial.println("[encore] Glimpse から歌詞を受け取れる");
+  lyricHost_ = true;
+  String kind = d["kind"] | "";
+  // 同じ曲かは場所で見る。ラジオは場所が同じまま曲名だけ替わるので、曲名も見る（向こうは &amp; を & に直してある）
+  title.replace("&amp;", "&");
+  bool same = normUri(uri) == normUri(d["uri"] | "") && (songLen || title == (d["title"] | ""));
+  JsonArray list = d["list"].as<JsonArray>();
+  Words k = !same || kind == "wait" ? Words::Wait
+            : kind == "time" && list.size() ? Words::Time
+            : kind == "text" && list.size() ? Words::Text
+            : kind == "inst" ? Words::Inst
+            : kind == "fail" ? Words::Fail : Words::None;
+  if (k == Words::Wait) {                    // 相手がまだ探している、またはまだ前の曲
+    lyricRetryAt_ = millis() + min(1000 + 500 * lyricTries_++, 10000);
+    if (lyricKind_ != Words::Wait) setLyrics(k);
+    return;
+  }
+  if (k == Words::Fail) lyricRetryAt_ = millis() + 45000;
+  setLyrics(k, k == Words::Time || k == Words::Text ? list : JsonArray());
+  Serial.printf("[encore] 歌詞：%s、%d 行\n", kind.c_str(), lyricN_);
+}
+
 // ---------- 作業のタスク ----------
 void worker(void*) {
   for (;;) {
@@ -1616,6 +1754,7 @@ void worker(void*) {
     uint32_t wait = slow_ ? 5000 : 1000;
     if (xQueueReceive(jobs, &j, pdMS_TO_TICKS(wait)) != pdTRUE) {
       poll();
+      stepLyrics();
       continue;
     }
     if (!base_.length() && !resolve()) continue;
@@ -1653,6 +1792,7 @@ void worker(void*) {
         break;
     }
     poll();
+    if (!uxQueueMessagesWaiting(jobs)) stepLyrics();   // 頼まれごとが残っていれば、そちらを先に
   }
 }
 
@@ -1740,6 +1880,7 @@ void setTarget(const String& name, const String& ip) {
     ip_ = ip;
     base_ = ip.length() ? "http://" + ip : String("");
     now_.reachable = false;               // 新しい Volumio の様子が届くまでは「探しています」
+    lyricReset_ = true;
   }
   pollSoon();
 }
@@ -1970,6 +2111,19 @@ void toggleLike() {
   post(J_LIKE);
 }
 void pollSoon() { post(J_POLL); }
+Words lyrics(int& n, uint32_t& version) {
+  Lock l;
+  n = lyricN_;
+  version = lyricVersion_;
+  return lyricKind_;
+}
+bool lyricAt(int i, float& at, String& text) {
+  Lock l;
+  if (i < 0 || i >= lyricN_) return false;
+  at = lyricLines_[i].at;
+  text = String(lyricText_ + lyricLines_[i].ofs);
+  return true;
+}
 void setSlow(bool slow) { slow_ = slow; }
 
 }  // namespace volumio

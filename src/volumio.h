@@ -73,6 +73,12 @@ void playAlbum(int index);               // このアルバムを1曲目から�
 void playAt(int index);        // 待ち行列のこの番号の曲から流す
 // 一覧の曲のジャケットを、dst の (x, y) に size 角で描く。まだ読めていなければ false（そのときは何も描かない）
 bool drawThumb(const String& art, M5Canvas& dst, int x, int y, int size);
+// 今の曲の歌詞。Encore は自分では探さず、Volumio と同じ機械で動く Glimpse（/api/lyrics）が見つけたものを受け取る。
+//   Off  受け取れる相手がいない（歌詞の画面は出さない）
+//   Wait 探している　Time 時間つき　Text 時間なし　Inst 歌の無い曲　None 見つからない　Fail 取りに行けない
+enum class Words : uint8_t { Off, Wait, Time, Text, Inst, None, Fail };
+Words lyrics(int& n, uint32_t& version);        // version は中身が変わるたびに増える
+bool lyricAt(int i, float& at, String& text);   // i 行目（at は始まりの秒）。無ければ false
 void setSlow(bool slow);       // 画面が消えている間は、様子を取る間隔をのばす
 
 }  // namespace volumio
