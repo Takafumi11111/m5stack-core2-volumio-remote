@@ -487,16 +487,13 @@ void drawLine(const String& s, const lgfx::IFont* font, uint16_t color, int boxY
 }
 
 // ---------- 絵（白い線と面だけで描く） ----------
-void iconShuffle(int cx, int cy, uint16_t c) {
-  cx -= 1;                                  // 右の矢の先が重いので、左へ寄せて真ん中に見せる
-  canvas.drawWideLine(cx - 9, cy - 5, cx - 4, cy - 5, 1, c);
-  canvas.drawWideLine(cx - 4, cy - 5, cx + 3, cy + 5, 1, c);
-  canvas.drawWideLine(cx + 3, cy + 5, cx + 7, cy + 5, 1, c);
-  canvas.drawWideLine(cx - 9, cy + 5, cx - 4, cy + 5, 1, c);
-  canvas.drawWideLine(cx - 4, cy + 5, cx + 3, cy - 5, 1, c);
-  canvas.drawWideLine(cx + 3, cy - 5, cx + 7, cy - 5, 1, c);
-  canvas.fillTriangle(cx + 6, cy - 9, cx + 6, cy - 1, cx + 10, cy - 5, c);
-  canvas.fillTriangle(cx + 6, cy + 1, cx + 6, cy + 9, cx + 10, cy + 5, c);
+void iconShuffle(int cx, int cy, uint16_t c) {   // 左右とも cx から 9 まで（丸の中で両側の空きが同じになる）
+  for (int k = -1; k <= 1; k += 2) {
+    canvas.drawWideLine(cx - 8, cy - 5 * k, cx - 4, cy - 5 * k, 1, c);
+    canvas.drawWideLine(cx - 4, cy - 5 * k, cx + 3, cy + 5 * k, 1, c);
+    canvas.drawWideLine(cx + 3, cy + 5 * k, cx + 6, cy + 5 * k, 1, c);
+    canvas.fillTriangle(cx + 5, cy + 5 * k - 4, cx + 5, cy + 5 * k + 4, cx + 9, cy + 5 * k, c);
+  }
 }
 
 void iconUndo(int cx, int cy, uint16_t c) {
