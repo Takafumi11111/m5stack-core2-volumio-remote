@@ -488,6 +488,7 @@ void drawLine(const String& s, const lgfx::IFont* font, uint16_t color, int boxY
 
 // ---------- 絵（白い線と面だけで描く） ----------
 void iconShuffle(int cx, int cy, uint16_t c) {
+  cx -= 1;                                  // 右の矢の先が重いので、左へ寄せて真ん中に見せる
   canvas.drawWideLine(cx - 9, cy - 5, cx - 4, cy - 5, 1, c);
   canvas.drawWideLine(cx - 4, cy - 5, cx + 3, cy + 5, 1, c);
   canvas.drawWideLine(cx + 3, cy + 5, cx + 7, cy + 5, 1, c);
@@ -499,6 +500,7 @@ void iconShuffle(int cx, int cy, uint16_t c) {
 }
 
 void iconUndo(int cx, int cy, uint16_t c) {
+  cy -= 1;
   canvas.fillArc(cx + 1, cy + 3, 8, 6, 180, 360, c);
   canvas.fillArc(cx + 1, cy + 3, 8, 6, 0, 40, c);
   canvas.fillTriangle(cx - 11, cy + 1, cx - 3, cy + 1, cx - 7, cy + 7, c);
@@ -518,6 +520,7 @@ void iconPause(int cx, int cy, uint16_t c) {
 void iconPlay(int cx, int cy, uint16_t c) { canvas.fillTriangle(cx - 4, cy - 8, cx - 4, cy + 8, cx + 9, cy, c); }
 
 void iconHeart(int cx, int cy, bool filled, uint16_t c, uint16_t back) {
+  cy += 1;                                  // 上のふくらみが重いので、下へ寄せて真ん中に見せる
   canvas.fillCircle(cx - 4, cy - 3, 5, c);
   canvas.fillCircle(cx + 4, cy - 3, 5, c);
   canvas.fillTriangle(cx - 9, cy - 1, cx + 9, cy - 1, cx, cy + 8, c);
@@ -542,6 +545,7 @@ void iconPrev(int cx, int cy, uint16_t c) {
 }
 
 void iconBack(int cx, int cy, uint16_t c) {   // 戻る（左向きの矢印）
+  cx += 1;
   canvas.fillTriangle(cx - 9, cy, cx - 2, cy - 7, cx - 2, cy + 7, c);
   canvas.fillRect(cx - 3, cy - 1, 12, 3, c);
 }
@@ -796,6 +800,7 @@ void drawPlayer(const volumio::Now& n) {
       canvas.fillRect(cx + 4, cy - 12, 7, 25, C_WHITE);
     }
     if (flashIcon >= 3) {
+      cy += 2;                              // iconHeart と同じ理由
       canvas.fillCircle(cx - 7, cy - 5, 8, C_WHITE);
       canvas.fillCircle(cx + 7, cy - 5, 8, C_WHITE);
       canvas.fillTriangle(cx - 15, cy - 2, cx + 15, cy - 2, cx, cy + 14, C_WHITE);
