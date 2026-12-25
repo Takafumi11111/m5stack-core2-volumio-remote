@@ -46,10 +46,10 @@ Core2 の画面で Wi-Fi を選べば、Volumio は自動で見つかる。
 **この曲で止める・音量**：`GET http://＜Volumio＞:4780/api/remote`
 
 ```json
-{"uri": "同じく uri", "until": false, "canUntil": true, "dac": {"name": "DAC の名前", "on": "", "done": {"key": "音量上", "ok": true, "n": 12}}}
+{"uri": "同じく uri", "until": false, "canUntil": true, "dac": {"name": "DAC の名前", "on": "", "done": {"key": "音量上", "ok": false, "n": 12}}}
 ```
 
-DAC の音量を動かせないときは、`dac` を `null` にする。頼むときは同じ所へ POST する（JSON。返事は GET と同じ形）。
+DAC の音量を動かせないときは、`dac` を `null` にする。`done` は最後に送れなかったボタンで、起こるたびに `n` を増やす（`ok` は、断られたら `false`、そのボタンが無ければ `"none"`、分からなければ `null`）。頼むときは同じ所へ POST する（JSON。返事は GET と同じ形）。
 
 - `{"a": "until", "v": true, "uri": "…"}`：この曲で止める（`false` で取り消す）
 - `{"a": "key", "v": "up"}`：音量を1回（`up`・`down`）

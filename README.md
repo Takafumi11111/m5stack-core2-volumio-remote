@@ -46,10 +46,10 @@ Volumio alone can't provide lyrics, “stop after this song” or DAC volume, so
 **Stop after this song, volume:** `GET http://<volumio>:4780/api/remote`
 
 ```json
-{"uri": "same uri", "until": false, "canUntil": true, "dac": {"name": "My DAC", "on": "", "done": {"key": "Volume up", "ok": true, "n": 12}}}
+{"uri": "same uri", "until": false, "canUntil": true, "dac": {"name": "My DAC", "on": "", "done": {"key": "Volume up", "ok": false, "n": 12}}}
 ```
 
-`dac` is `null` when the volume can't be controlled. Requests are JSON POSTs to the same address and return the same form:
+`dac` is `null` when the volume can't be controlled. `done` is the last button that failed, with `n` going up each time (`ok` is `false` if refused, `"none"` if there is no such button, `null` if unknown). Requests are JSON POSTs to the same address and return the same form:
 
 - `{"a": "until", "v": true, "uri": "…"}`: stop after this song (`false` cancels)
 - `{"a": "key", "v": "up"}`: one volume step (`up` or `down`)
