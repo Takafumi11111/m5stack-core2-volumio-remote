@@ -337,35 +337,43 @@ struct SlowReader {
   WiFiClient* s;
   uint32_t timeoutMs;
   uint32_t last, start;
-  size_t count;
+  size_t count;                        // 渡した大きさ
   size_t limit = SIZE_MAX;             // これより大きい返事は、途中でやめる
+  // 届いた分をまとめて受け取っておき、1文字ずつはここから渡す。
+  // （WiFiClient に1文字ごとに聞くと、そのたびに通信の側へ問い合わせるので、大きな返事ほど遅くなる）
+  char buf[1024];
+  size_t pos = 0, fill = 0;
   SlowReader(WiFiClient* stream, uint32_t timeout)
       : s(stream), timeoutMs(timeout), last(millis()), start(millis()), count(0) {}
-  int read() {
-    if (count >= limit || millis() - start > kReadLimitMs) return -1;
-    while (s->available() <= 0) {
-      if (!s->connected() || millis() - last > timeoutMs) return -1;
+  // 次の分が届くまで待って受け取る。もう来なければ false
+  bool more() {
+    if (millis() - start > kReadLimitMs) return false;
+    int a;
+    while ((a = s->available()) <= 0) {
+      if (!s->connected() || millis() - last > timeoutMs) return false;
       delay(1);
     }
+    int r = s->read((uint8_t*)buf, min((size_t)a, sizeof(buf)));
+    if (r <= 0) return false;
+    pos = 0;
+    fill = r;
     last = millis();
-    count++;
-    return s->read();
+    return true;
   }
-  size_t readBytes(char* buf, size_t n) {
+  int read() {
+    if (count >= limit || (pos >= fill && !more())) return -1;
+    count++;
+    return (uint8_t)buf[pos++];
+  }
+  size_t readBytes(char* dst, size_t n) {
     size_t got = 0;
-    while (got < n) {
-      if (count >= limit || millis() - start > kReadLimitMs) break;
-      int a = s->available();
-      if (a <= 0) {
-        int c = read();
-        if (c < 0) break;
-        buf[got++] = (char)c;
-        continue;
-      }
-      size_t r = s->readBytes(buf + got, min((size_t)a, n - got));
-      got += r;
-      count += r;
-      last = millis();
+    while (got < n && count < limit) {
+      if (pos >= fill && !more()) break;
+      size_t k = min(min(n - got, fill - pos), limit - count);
+      memcpy(dst + got, buf + pos, k);
+      pos += k;
+      got += k;
+      count += k;
     }
     return got;
   }
@@ -1441,7 +1449,10 @@ void saveUndo() {
 }
 
 void doShuffle() {
-  if (!loadAlbums()) {   // 錠：albums_ を書くのは、この作業のタスクだけなので、ここで読むのに錠は要らない
+  uint32_t t0 = millis();
+  // 一覧があれば、古くてもまず使う（取り直すのは、鳴らしたあと）。
+  // 錠：albums_ を書くのは、この作業のタスクだけなので、ここで読むのに錠は要らない
+  if (!albumN_ && !restoreAlbums() && !loadAlbums()) {
     toast(TR("アルバムがありません", "No albums"));
     return;
   }
@@ -1484,10 +1495,14 @@ void doShuffle() {
   out["index"] = 0;
   String body;
   serializeJson(out, body);
+  uint32_t t1 = millis();
   if (!postJson("/api/v1/replaceAndPlay", body)) {
     toast(TR("Volumio に接続できません", "Can't reach Volumio"));
     return;
   }
+  Serial.printf("[encore] おまかせ %u 曲：選ぶ %u ms・全部で %u ms\n", (unsigned)chosen.size(), (unsigned)(t1 - t0),
+                (unsigned)(millis() - t0));
+  if (!albumsAt_ || millis() - albumsAt_ >= 600000) post(J_ALBUMS);
   for (size_t k = 0; k < chosen.size(); k++) recentAdd(seen[k]);
   undoUntil_ = undoValid_ ? millis() + kUndoMs : 0;
   toast(i18n::en ? "Shuffle: " + String(chosen.size()) + " songs" : "おまかせ " + String(chosen.size()) + "曲");
