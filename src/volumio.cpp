@@ -1,6 +1,7 @@
 // Volumio とのやりとり。PC やほかのサーバーを通さず、Core2 の上で直接行う。
 //   様子        REST の getState を1秒ごと（画面が消えている間は5秒ごと）
-//   おまかせ    REST の browse?uri=albums:// からアルバムをランダムに選び、1枚から1曲ずつ 25 曲 → replaceAndPlay
+//   おまかせ    REST の browse?uri=albums:// からアルバムをランダムに選び、1枚から1曲ずつ 25 曲。
+//               先に 3 曲だけ replaceAndPlay で鳴らし、残りは addToQueue で足す
 //               入れ替える前の並び（getQueue）を覚えておき、6秒の間だけ「元に戻す」で戻せる
 //   いいね      Volumio のお気に入り。照らし合わせは REST の browse?uri=favourites、
 //               入れる・外すは REST に無いので socket.io（ロングポーリング）の addToFavourites・removeFromFavourites
@@ -28,6 +29,7 @@ namespace volumio {
 namespace {
 
 constexpr int kCount = 25;             // おまかせで入れる曲の数
+constexpr int kFirst = 3;              // そのうち、先に選んで鳴らす数（残りは鳴っている間に足す）
 constexpr uint32_t kUndoMs = 6000;     // 「元に戻す」が使える長さ
 constexpr uint32_t kUndoAlbumMs = 15000;  // アルバムを流したあとは 15 秒（CM4Stack の画面と同じ）
 constexpr size_t kArtMax = 5600 * 1024;     // ジャケットの読み込みの上限（Volumio は 5MB までの絵を返すので、それより少し大きく）
@@ -62,6 +64,7 @@ bool hasToast_ = false;
 volatile bool shuffling_ = false;     // おまかせの途中（画面のおまかせのボタンが回る）
 volatile bool liking_ = false;        // いいねの途中
 volatile uint32_t undoUntil_ = 0;
+volatile bool fillStop_ = false;      // おまかせの残りを足すのをやめる（元に戻す・別のものを流す、と頼まれた）
 volatile bool slow_ = false;
 
 String name_, ip_, base_;              // ip_ と base_ は作業のタスクだけが書き、読むときは baseUrl()・lastIp() で（錠をかけて写す）
@@ -1456,6 +1459,7 @@ void doShuffle() {
     toast(TR("アルバムがありません", "No albums"));
     return;
   }
+  fillStop_ = false;
   saveUndo();
   // アルバムをランダムな順に並べ、1枚から1曲ずつ選ぶ（曲の無いアルバムがあっても足りるよう、多めに見る）
   uint32_t* order = (uint32_t*)heap_caps_malloc(albumN_ * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
@@ -1468,7 +1472,32 @@ void doShuffle() {
   JsonArray chosen = out["list"].to<JsonArray>();
   uint32_t seen[kCount];
   size_t looked = 0;
+  // 先の数曲がそろったら鳴らす。鳴り始めたら「元に戻す」も押せるように、回すのをやめる
+  bool started = false, failed = false;
+  auto start = [&]() {
+    out["item"] = chosen[0];
+    out["index"] = 0;
+    String body;
+    serializeJson(out, body);
+    out.remove("item");
+    out.remove("index");
+    uint32_t t1 = millis();
+    if (!postJson("/api/v1/replaceAndPlay", body)) {
+      toast(TR("Volumio に接続できません", "Can't reach Volumio"));
+      failed = true;
+      return;
+    }
+    started = true;
+    Serial.printf("[encore] おまかせ 先の %u 曲：選ぶ %u ms・鳴らすまで %u ms\n", (unsigned)chosen.size(), (unsigned)(t1 - t0),
+                  (unsigned)(millis() - t0));
+    for (size_t k = 0; k < chosen.size(); k++) recentAdd(seen[k]);
+    undoUntil_ = undoValid_ ? millis() + kUndoMs : 0;
+    shuffling_ = false;
+    toast(TR("おまかせ", "Shuffle"));
+    poll();
+  };
   for (size_t i = 0; i < albumN_ && (int)chosen.size() < kCount && looked < (size_t)kCount * 3; i++, looked++) {
+    if (fillStop_) break;
     JsonDocument a(&psram);
     if (!getJson("/api/v1/browse?uri=" + urlEncode(albums_ + albumOfs_[order[i]]), a, &f, 8000)) continue;
     JsonObject pick;
@@ -1485,27 +1514,33 @@ void doShuffle() {
     if (pick.isNull()) continue;
     seen[chosen.size()] = hashOf(normUri(pick["uri"] | ""));
     copySong(pick, chosen.add<JsonObject>());
+    if (!started && (int)chosen.size() == kFirst) {
+      start();
+      if (failed) break;
+    } else if (started && chosen.size() % 5 == 0) {
+      poll();                                // 選んでいる間も、画面の曲と時間を合わせておく
+    }
   }
   heap_caps_free(order);
+  if (failed || fillStop_) return;
   if (!chosen.size()) {
     toast(TR("再生できる曲がありません", "No playable songs"));
     return;
   }
-  out["item"] = chosen[0];
-  out["index"] = 0;
-  String body;
-  serializeJson(out, body);
-  uint32_t t1 = millis();
-  if (!postJson("/api/v1/replaceAndPlay", body)) {
-    toast(TR("Volumio に接続できません", "Can't reach Volumio"));
-    return;
+  if (!started) start();                     // 3 曲に満たないとき
+  if (failed) return;
+  size_t n = chosen.size(), first = min(n, (size_t)kFirst);
+  if (n > first) {
+    for (size_t k = 0; k < first; k++) chosen.remove(0);
+    String body;
+    serializeJson(chosen, body);
+    bool ok = postJson("/api/v1/addToQueue", body);
+    if (ok) for (size_t k = first; k < n; k++) recentAdd(seen[k]);
+    Serial.printf("[encore] おまかせ 残りの %u 曲：%s、全部で %u ms\n", (unsigned)(n - first), ok ? "OK" : "だめ",
+                  (unsigned)(millis() - t0));
+    post(J_QUEUE);                           // 次の曲の一覧を、足したあとの並びにする
   }
-  Serial.printf("[encore] おまかせ %u 曲：選ぶ %u ms・全部で %u ms\n", (unsigned)chosen.size(), (unsigned)(t1 - t0),
-                (unsigned)(millis() - t0));
   if (!albumsAt_ || millis() - albumsAt_ >= 600000) post(J_ALBUMS);
-  for (size_t k = 0; k < chosen.size(); k++) recentAdd(seen[k]);
-  undoUntil_ = undoValid_ ? millis() + kUndoMs : 0;
-  toast(i18n::en ? "Shuffle: " + String(chosen.size()) + " songs" : "おまかせ " + String(chosen.size()) + "曲");
 }
 
 void doUndo() {
@@ -1922,6 +1957,7 @@ void worker(void*) {
         command(String("cmd=") + j.cmd);
         break;
       case J_SHUFFLE:
+        shuffling_ = true;                 // 前のおまかせの残りを足している間に押されたときのため
         doShuffle();
         shuffling_ = false;
         break;
@@ -2149,12 +2185,17 @@ void pause() { postCmd("pause"); }
 void play() { postCmd("play"); }
 void shuffle() {
   if (shuffling_) return;
+  fillStop_ = true;
   shuffling_ = true;
   post(J_SHUFFLE);
 }
-void undo() { post(J_UNDO); }
+void undo() {
+  fillStop_ = true;
+  post(J_UNDO);
+}
 void shuffleLiked() {
   if (shuffling_) return;
+  fillStop_ = true;
   shuffling_ = true;
   post(J_SHUFFLE_LIKED);
 }
@@ -2219,6 +2260,7 @@ bool albumAt(int i, String& title, String& artist, String& art) {
 }
 void playAlbum(int index) {
   if (shuffling_) return;
+  fillStop_ = true;
   shuffling_ = true;
   char b[12];
   snprintf(b, sizeof(b), "%d", index);
