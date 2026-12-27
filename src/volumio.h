@@ -17,6 +17,7 @@ struct Now {
   bool liked = false;
   int position = 0;            // 待ち行列の中で今の曲が何番目か（0 から）
   bool random = false;         // Volumio のランダム再生（次の曲が待ち行列の順とは限らない）
+  bool outside = false;        // AirPlay など、Volumio の並びの外から鳴っている（getState の volatile）
   uint32_t artVersion = 0;     // ジャケットが替わるたびに増える
 };
 

@@ -1246,6 +1246,7 @@ void poll() {
     now_.durationS = d["duration"] | 0;
     now_.position = d["position"] | 0;
     now_.random = d["random"] | false;
+    now_.outside = d["volatile"] | false;
     if (!hold) {
       now_.playing = playing;
       if (millis() >= seekHoldUntil_) {
@@ -2139,19 +2140,22 @@ String lastIp() {
 
 // 再生／一時停止は、Volumio の返事を待たずに画面を先に変える（次の様子の取得で正しい値に戻る）
 // 「toggle」は Volumio の側の様子で向きが決まるので、曲の読み込み中などに押すと効かないことがある。
-// 画面に出している向きから「play」か「pause」をはっきり送る
+// 画面に出している向きから「play」か「pause」をはっきり送る。
+// ただし AirPlay などの続きは「toggle」で頼む（「play」は Volumio の並びを鳴らす命令なので、AirPlay が切れて前のアルバムが鳴る。
+// 「toggle」なら、止まっているときは Volumio が元の相手に続きを頼んでくれる）
 void togglePlay() {
-  bool to;
+  bool to, outside;
   {
     Lock l;
     if (now_.playing) now_.seekMs += millis() - now_.fetchedAt;
     now_.fetchedAt = millis();
     to = !now_.playing;
+    outside = now_.outside;
     now_.playing = to;
     holdPlaying_ = to;
     holdUntil_ = millis() + 3000;
   }
-  postCmd(to ? "play" : "pause");
+  postCmd(!to ? "pause" : outside ? "toggle" : "play");
 }
 // 止めているときの曲送りは、送った直後に一時停止も送って、止まったままにする
 // （Volumio の next・prev は流し始めてしまうため。読み込みが始まる前に止めるので、ふつうは音は出ない）
